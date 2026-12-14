@@ -10,8 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from ssh_git_review import git, init
-from ssh_workspace import request, start, wait
+from fixtures.owner_process import git, init, request, start, wait
 from fixtures.protobuf_pairing import prepare
 
 
@@ -54,7 +53,7 @@ def verify(build, output):
         viewer = app / "Contents/MacOS/kraken"
         viewer.parent.mkdir(parents=True)
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleExecutable": "kraken", "CFBundleIdentifier": "com.kraken.ssh-transfer-fixture",
+            "CFBundleExecutable": "kraken", "CFBundleIdentifier": "com.kraken.paired-transfer-fixture",
             "CFBundleName": "Kraken Transfer Fixture", "CFBundlePackageType": "APPL",
         }))
         subprocess.run(["/bin/cp", "-c", build / "kraken", viewer], check=True)
@@ -78,7 +77,7 @@ def verify(build, output):
             }))
             result = subprocess.run([viewer, "--workspace", source, *source_args, "--snapshot", picture],
                                     env=dict(os.environ, CODEX_CLIENT_VISUAL_FIXTURE="1",
-                                             CODEX_CLIENT_SNAPSHOT_VIEW="ssh-transfer",
+                                             CODEX_CLIENT_SNAPSHOT_VIEW="paired-transfer",
                                              CODEX_CLIENT_SNAPSHOT_APPEARANCE="dark"),
                                     capture_output=True, text=True, timeout=40)
             (output / f"{label}.log").write_text(result.stdout + result.stderr)

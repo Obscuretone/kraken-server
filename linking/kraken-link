@@ -43,9 +43,9 @@ def clean_env():
             if not key.startswith(("KRAKEN_", "CODEX_CLIENT_", "DYLD_", "LD_PRELOAD"))}
 
 
-def run(*cmd, data=None, output=False, timeout=30):
+def run(*cmd, data=None, output=False, timeout=30, stderr=None):
     result = subprocess.run(list(map(str, cmd)), text=True, input=data, timeout=timeout,
-                            stdout=subprocess.PIPE if output else None,
+                            stdout=subprocess.PIPE if output else None, stderr=stderr,
                             env=clean_env(), check=True)
     return result.stdout
 
@@ -79,8 +79,12 @@ def private(item, directory=False):
     return item
 
 
-def new_folder(item):
+def require_new(item):
     require(not item.exists() and not item.is_symlink(), f"Choose a new directory. {item} already exists.")
+
+
+def new_folder(item):
+    require_new(item)
     parent = item.parent.resolve(strict=True)
     item = parent / item.name
     require(not item.is_relative_to(ROOT), "Keep private state outside the release folder.")
@@ -241,12 +245,36 @@ def invitation(args):
 
 
 def join(args):
-    code, route, workspace = invitation(args)
+    if args.action == "join":
+        require_new(args.profile)
+    try:
+        code, route, workspace = invitation(args)
+    except (KeyboardInterrupt, EOFError):
+        raise ValueError("Cancelled before contacting the owner.") from None
     if args.action == "inspect":
         return
     tool = executable(args, OWNER)
     folder = new_folder(args.profile)
-    link = json.loads(run(tool, "--pair-with", folder / "credentials", data=code + "\n", output=True))
+    try:
+        device = redeem(tool, folder, code, route, workspace)
+    except (KeyboardInterrupt, subprocess.SubprocessError, OSError, ValueError, KeyError,
+            TypeError, AttributeError, RecursionError):
+        # The owner may have accepted the code even if we never received its reply.
+        raise ValueError(
+            'Could not confirm pairing. Keep the link directory private.\n'
+            'On the owner, run ./kraken-link devices "$O". If this attempt left an unused '
+            'invitation or grant, verify its ID and use ./kraken-link disown "$O" to revoke it. '
+            'Never guess between devices.\n'
+            'Retry with a fresh invitation and a new link directory.'
+        ) from None
+    print("Paired via pinned TLS. Device ID", device)
+    print("Keep this profile private. Make a different invitation for each client.")
+
+
+def redeem(tool, folder, code, route, workspace):
+    # Keep the helper's output private, including diagnostics on partial failure.
+    link = json.loads(run(tool, "--pair-with", folder / "credentials", data=code + "\n",
+                          output=True, stderr=subprocess.DEVNULL))
     require(link["installation_id"] == route["installation_id"] and link["workspace"] == workspace,
             "Pairing result mismatch. Disown this invitation on the owner.")
     credential = private(Path(link["config"]))
@@ -255,8 +283,7 @@ def join(args):
     device = token.partition(".")[0]
     require(re.fullmatch("[a-f0-9]{64}", device), "Unexpected pairing credential.")
     save(folder / "profile.json", {"format": 1, "role": "link", "device": device, "link": link})
-    print("Paired via pinned TLS. Device ID", device)
-    print("Keep this profile private. Make a different invitation for each client.")
+    return device
 
 
 def view(args):
@@ -314,7 +341,7 @@ def gateway_init(args):
                                       "subject": args.subject, "port": args.port})
     print(f"Configured {len(projects)} linked workspace(s) for {address}.")
     print("Keep nginx-proxy-key.conf private. Install it only on your trusted edge.")
-    print("No proxy, tunnel or gateway has started.")
+    print("No proxy or gateway has started.")
 
 
 def gateway(args):
@@ -324,17 +351,46 @@ def gateway(args):
     env = clean_env()
     env.update(KRAKEN_SYNC_AUTH="ntka", KRAKEN_SYNC_TOKEN_FILE=str(private(directory / "proxy.key")),
                KRAKEN_SYNC_OWNER_SUB=info["subject"], KRAKEN_SYNC_ORIGIN=address,
-               KRAKEN_SYNC_ENGINE="claude-chat-only", KRAKEN_SYNC_PORT=str(port(info["port"])),
+               KRAKEN_SYNC_ENGINE="claude-chat-only",
                KRAKEN_SYNC_WORKSPACES_FILE=str(private(directory / "workspaces.json")),
                KRAKEN_SYNC_STATE_DIR=str(private(directory / "state", True)),
                KRAKEN_DESKTOP_BRIDGE_SOCKET=str(directory / "no-local-owner.sock"))
+    if args.edge:
+        env["KRAKEN_SYNC_SOCKET"] = str(args.edge)
+    else:
+        env["KRAKEN_SYNC_PORT"] = str(port(info["port"]))
     if args.control:
         env.update(KRAKEN_SYNC_NATIVE_CONTROL="1",
                    KRAKEN_SYNC_APPROVAL_AUDIT=str(private(directory / "approvals.jsonl")))
-    print("Starting a foreground gateway on loopback.",
+    print("Starting the same-host gateway." if args.edge else "Starting a loopback gateway.",
           "Native control enabled with an approval log." if args.control else "Native history is read-only.",
           flush=True)
     os.execve(binary, [binary], env)
+
+
+WEB_FILES = {
+    "index.html", "app.js", "protobuf.mjs", "automations.mjs", "markdown-it.mjs",
+    "style.css", "manifest.webmanifest", "service-worker.js", "icon-256.png", "icon-512.png",
+}
+
+
+def edge_files(folder, names, sums):
+    """Read exactly the files we intend to install and retain the verified bytes."""
+    require(folder.is_dir() and folder.resolve(strict=True) == folder, "Use the original kit directories.")
+    files = {}
+    for item in folder.rglob("*"):
+        require(not item.is_symlink(), "The edge kit contains a symbolic link.")
+        if item.is_dir() or item.name == ".DS_Store":
+            continue
+        name = item.relative_to(folder).as_posix()
+        require(name in names and item.is_file(), "Unexpected edge file. Use a clean kit.")
+        data = item.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        require(f"{digest}  {item.relative_to(ROOT).as_posix()}" in sums,
+                f"Changed edge file {name}. Build a fresh kit from verified source.")
+        files[name] = data
+    require(files.keys() == names, "An edge file is missing. Use a complete kit.")
+    return files
 
 
 def edge(args):
@@ -345,19 +401,55 @@ def edge(args):
     require(issuer_url.hostname != gateway_url.hostname, "Use a separate ntka issuer host.")
     require(re.fullmatch(r"[A-Za-z0-9_:@.-]{1,255}", info["subject"]), "This subject needs manual nginx escaping.")
     require(re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", args.client_id), "Use a simple OIDC client ID.")
-    templates = ROOT / "edge-templates"
-    assets = ROOT / "edge"
-    require(templates.is_dir() and assets.is_dir(), "Use the complete unpacked kit to stage the edge.")
-    tree = new_folder(args.destination)
     dest = "etc/kraken-ntka/"
     site = "opt/kraken-web-edge/"
+    install = {
+        "kraken-ntka.nginx-identity.conf": dest + "nginx-identity.conf",
+        "kraken-web-edge.nginx-mac.conf": dest + "nginx-edge-mac.conf",
+        "kraken-web-edge.nginx.conf": "etc/nginx/conf.d/kraken.conf",
+        "kraken-ntka.hosted-sessions.env": dest + "hosted-sessions.env",
+        "kraken-ntka-sessions.valkey.conf": "etc/kraken-ntka-sessions/valkey.conf",
+        "kraken-ntka-templates/error.html": site + "signin-templates/error.html",
+        "kraken-gateway.tmpfiles.conf": "etc/tmpfiles.d/kraken-gateway.conf",
+        "kraken-ntka-proxy.service": "etc/systemd/system/kraken-ntka-proxy.service",
+        "kraken-ntka-sessions.service": "etc/systemd/system/kraken-ntka-sessions.service",
+        "kraken-ntka-proxy.service.d/hosted-sessions.conf": "etc/systemd/system/kraken-ntka-proxy.service.d/hosted-sessions.conf",
+    }
+    # Verify both sets before touching the destination or reading the gateway secret.
+    sums = ROOT / "SHA256SUMS"
+    require(sums.is_file() and not sums.is_symlink(), "Use a complete kit with checksums.")
+    entries = set(sums.read_text().splitlines())
+    templates = edge_files(ROOT / "edge-templates", set(install) | {"kraken-ntka.oauth2-proxy.cfg"}, entries)
+    assets = edge_files(ROOT / "edge", WEB_FILES, entries)
+    site_template = templates["kraken-web-edge.nginx.conf"].decode()
+    include = templates["kraken-web-edge.nginx-mac.conf"].decode()
+    upstreams = re.findall(r"upstream\s+(\S+)\s*\{([^}]*)\}", site_template)
+    require([(name, body.strip()) for name, body in upstreams] == [
+        ("kraken_local_gateway", "server unix:/run/kraken-gateway/gateway.sock;")
+    ], "Use the matched local gateway template. No remote upstream is supported.")
+    # Match the reviewed template, including every local sign-in route.
+    auth = "http://127.0.0.1:8790"
+    local = "http://kraken_local_gateway"
+    routes = [auth + "/oauth2/auth", auth + "$kraken_sign_out_path", auth, local, local]
+    proxy = re.compile(r"\bproxy_pass\s+([^;]+);")
+    require(proxy.findall(site_template) == routes and proxy.findall(include) == [local]
+            and site_template.count("include /etc/kraken-ntka/nginx-edge-mac.conf;") == 2,
+            "Use the matched local gateway routes.")
+
+    token = private(directory / "proxy.key").read_text()
+    key_header = private(directory / "nginx-proxy-key.conf").read_text()
+    require(re.fullmatch("[0-9a-f]{64}", token)
+            and key_header == f'proxy_set_header X-Kraken-Proxy-Key "{token}";\n',
+            "The gateway key and nginx header do not match. Check the private profile.")
+    tree = new_folder(args.destination)
+
     def write(name, content):
         result = tree / name
         result.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         create(result, content)
 
     def render(name):
-        content = (templates / name).read_text()
+        content = templates[name].decode()
         hosts = {"kraken.example.test": gateway_url.hostname, "login.example.test": issuer_url.hostname}
         return re.sub(r"(?:kraken|login)[.]example[.]test", lambda match: hosts[match[0]], content)
 
@@ -372,32 +464,16 @@ def edge(args):
     write(dest + "oauth2-proxy.cfg", cfg)
     subject = info["subject"].replace(".", "[.]")
     write(dest + "nginx-edge-owner.conf", f'"~^{subject}$" /{site}owner;\n')
-    write(dest + "nginx-proxy-key.conf", private(directory / "nginx-proxy-key.conf").read_text())
-    for name, filename in {
-        "kraken-ntka.nginx-identity.conf": dest + "nginx-identity.conf",
-        "kraken-web-edge.nginx-mac.conf": dest + "nginx-edge-mac.conf",
-        "kraken-web-edge.nginx.conf": "etc/nginx/conf.d/kraken.conf",
-        "kraken-ntka.hosted-sessions.env": dest + "hosted-sessions.env",
-        "kraken-ntka-sessions.valkey.conf": "etc/kraken-ntka-sessions/valkey.conf",
-        "kraken-ntka-templates/error.html": site + "signin-templates/error.html",
-        "kraken-web-relay.tmpfiles.conf": "etc/tmpfiles.d/kraken-web-relay.conf",
-        "kraken-web-relay.sshd.conf": "etc/ssh/sshd_config.d/90-kraken.conf",
-        "kraken-ntka-proxy.service": "etc/systemd/system/kraken-ntka-proxy.service",
-        "kraken-ntka-sessions.service": "etc/systemd/system/kraken-ntka-sessions.service",
-        "kraken-ntka-proxy.service.d/hosted-sessions.conf": "etc/systemd/system/kraken-ntka-proxy.service.d/hosted-sessions.conf",
-    }.items():
-        text = render(name)
-        write(filename, text + "\nMatch all\n" if name.endswith(".sshd.conf") else text)
+    write(dest + "nginx-proxy-key.conf", key_header)
+    for name, filename in install.items():
+        write(filename, render(name))
     static = tree / site / "owner"
     static.mkdir(mode=0o700)
-    for file in assets.iterdir():
-        if file.name == ".DS_Store":
-            continue
-        require(file.is_file() and not file.is_symlink(), "Invalid staged web asset")
-        (static / file.name).write_bytes(file.read_bytes())
+    for name, data in assets.items():
+        (static / name).write_bytes(data)
     print("Private edge tree staged at", tree)
     print("Contains the proxy key. Only opt/kraken-web-edge/owner belongs in the static web root.")
-    print("Review GATEWAY.md for permissions, SSO credentials, TLS, the tunnel and tests. No host was changed.")
+    print("Review GATEWAY.md for permissions, SSO credentials, TLS, the local socket and tests. No host was changed.")
 
 
 def choose(items, display, message):
@@ -497,7 +573,9 @@ def main():
     p.add_argument("--client-id", default="kraken")
     p.add_argument("--renew-sessions", action="store_true",
                    help="Opt into 2-minute refresh and an 8-hour cookie for an issuer with revocable refresh tokens")
-    p = add("gateway", "Run the ntka gateway on loopback in the foreground", gateway)
+    p = add("gateway", "Run the ntka gateway locally in the foreground", gateway)
+    p.add_argument("--edge", type=path, nargs="?", const=Path("/run/kraken-gateway/gateway.sock"),
+                   metavar="SOCKET", help="Serve the same-host HTTPS edge on a private Unix socket only")
     p.add_argument("--control", action="store_true", help="Allow native chat actions and require an approval log")
     add("devices", "List the local device registry and full IDs", manage)
     p = add("approve", "Approve a hosted device ID verified on its own screen", manage)

@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
-TAG = "v0.1.0-alpha.1"
+TAG = "v0.1.0-alpha.2"
 
 
 def require(ok, message):
@@ -41,9 +41,39 @@ def checksums(files):
     return "".join(f"{files[name]}  {name}\n" for name in sorted(files))
 
 
+def check_edge(templates):
+    """Reject a stale transport in either a source checkout or a built kit."""
+    for item in templates.rglob("*"):
+        relative = item.relative_to(templates).as_posix().lower()
+        require(not item.is_symlink(), f"Unexpected template symlink at {item}")
+        require("ssh" not in relative and "kraken-web-relay" not in relative,
+                "Remove the obsolete forwarding templates")
+        if item.is_file() and item.name != ".DS_Store":
+            require(not re.search(r"(?i)\b(?:ssh|sshd|autossh)\b|kraken-web-relay", item.read_text()),
+                    f"Unsupported transport in {relative}")
+    site = (templates / "kraken-web-edge.nginx.conf").read_text()
+    include = (templates / "kraken-web-edge.nginx-mac.conf").read_text()
+    rule = (templates / "kraken-gateway.tmpfiles.conf").read_text()
+    blocks = re.findall(r"upstream\s+(\S+)\s*\{([^}]*)\}", site)
+    require([(name, body.strip()) for name, body in blocks] == [
+        ("kraken_local_gateway", "server unix:/run/kraken-gateway/gateway.sock;")
+    ], "Use only the same-host gateway socket")
+    # Match the reviewed template, including every local sign-in route.
+    auth = "http://127.0.0.1:8790"
+    local = "http://kraken_local_gateway"
+    routes = [auth + "/oauth2/auth", auth + "$kraken_sign_out_path", auth, local, local]
+    proxy = re.compile(r"\bproxy_pass\s+([^;]+);")
+    require(proxy.findall(site) == routes and proxy.findall(include) == [local]
+            and site.count("include /etc/kraken-ntka/nginx-edge-mac.conf;") == 2,
+            "Use the matched local gateway routes.")
+    require("d /run/kraken-gateway 2710 kraken-gateway www-data -" in rule.splitlines(),
+            "Check the protected gateway directory")
+
+
 def main():
     sums = ROOT / "SHA256SUMS"
     require(sums.is_file() and not sums.is_symlink(), "Missing kit checksums")
+    check_edge(ROOT / "edge-templates")
     files = inventory(ROOT)
     require(sums.read_text() == checksums(files),
             "Kit contents changed. Build into a new directory from verified source.")

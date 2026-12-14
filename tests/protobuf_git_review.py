@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Git reviews and index updates through a throwaway OpenSSH workspace owner."""
+"""Exercise Git reviews and index updates through a paired workspace owner."""
 
 from contextlib import ExitStack
 import json
@@ -12,18 +12,8 @@ import subprocess
 import sys
 import tempfile
 
-from ssh_workspace import configure_ssh, request, start, wait
-
-
-def git(folder, *args, env=None):
-    return subprocess.check_output(["/usr/bin/git", "-c", "core.hooksPath=/dev/null",
-                                    "-c", "commit.gpgsign=false", "-C", folder, *args], text=True, env=env)
-
-
-def init(folder):
-    git(folder, "init", "-q", "-b", "fixture-main")
-    git(folder, "config", "user.name", "Kraken fixture")
-    git(folder, "config", "user.email", "kraken-fixture@example.test")
+from fixtures.owner_process import git, init, request, run_fixture, start, wait, wait_paired
+from fixtures.protobuf_pairing import prepare
 
 
 def workspace_request(socket_path, workspace, epoch, scope="unstaged", selected=None, update=None, stamp=None):
@@ -39,7 +29,7 @@ def review(socket_path, workspace, epoch, **kwargs):
     return response["result"]["Ok"]
 
 
-def verify(build, output):
+def verify(build, output, owner_only):
     tests = Path(__file__).resolve().parent
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp", prefix="kr-git-")))
@@ -67,73 +57,60 @@ def verify(build, output):
         (project / "review.txt").write_text(source)
         (project / "unrelated.txt").write_text("separate staged change\n")
 
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-        configure_ssh(root, port)
-        config = root / "git-ssh"
-        config.write_text("\n".join(line for line in (root / "trusted").read_text().splitlines()
-                                    if "LocalForward " not in line) + "\n")
+        link, _ = prepare(root / "pairing")
         env = {var: os.environ[var] for var in ("PATH", "TMPDIR", "LANG") if var in os.environ}
         mac_git = dict(env, GIT_DIR=str(local / ".git"), GIT_WORK_TREE=str(local))
         assert "LOCAL-MAC-GIT-DIFF" in git(project, "diff", "--", env=mac_git)
         local_before = git(local, "status", "--porcelain=v1")
         socket_path = root / "owner.sock"
         owner = start(stack, [build / "kraken-server", "--workspace", project,
-                              "--control-socket", socket_path, "--codex", tests / "fake_server.py",
+                              "--control-socket", socket_path, "--owner-link", root / "pairing/server.json",
+                              "--codex", tests / "fake_server.py",
                               "--claude", "/usr/bin/false"], output / "owner.log", cwd=root, env=mac_git)
-        wait(socket_path.exists, owner, "owner socket")
+        wait_paired(owner, output / "owner.log")
         epoch = request(socket_path, "owner_hello", workspace=str(project))["engine"]
-        daemon = start(stack, ["/usr/sbin/sshd", "-D", "-e", "-f", root / "sshd"], output / "ssh.log")
-        wait(lambda: "Server listening" in (output / "ssh.log").read_text(), daemon, "SSH server")
-        forward = root / "forward.sock"
-        viewer = start(stack, ["/usr/bin/ssh", "-N", "-T", "-F", config, "-L", f"{forward}:{socket_path}",
-                               "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                               "-o", "UpdateHostKeys=no", "-o", "ExitOnForwardFailure=yes",
-                               "-o", "StreamLocalBindMask=0177", "fixture-ssh"], output / "viewer.log")
-        wait(forward.exists, viewer, "private SSH forward")
 
-        status = request(forward, "git_status", engine=epoch, workspace=str(project))
+        status = request(socket_path, "git_status", engine=epoch, workspace=str(project))
         assert "review.txt" in status["result"]["Ok"] and "outside.txt" not in status["result"]["Ok"], status
-        assert request(forward, "git_status", engine=epoch, workspace=str(remote)) == {"type": "wrong_workspace"}
-        assert request(forward, "git_status", engine="stale-owner", workspace=str(project)) == {"type": "engine_changed"}
-        original = review(forward, project, epoch, selected="review.txt")
+        assert request(socket_path, "git_status", engine=epoch, workspace=str(remote)) == {"type": "wrong_workspace"}
+        assert request(socket_path, "git_status", engine="stale-owner", workspace=str(project)) == {"type": "engine_changed"}
+        original = review(socket_path, project, epoch, selected="review.txt")
         assert "REMOTE-OWNER-GIT-DIFF" in original["patch"] and "LOCAL-MAC-GIT-DIFF" not in original["patch"]
         assert len(original["hunks"]) == 2
         assert all(file["path"] != "outside.txt" for file in original["files"])
-        escaped = workspace_request(forward, project, epoch, selected="../outside.txt",
+        escaped = workspace_request(socket_path, project, epoch, selected="../outside.txt",
                                     update="file", stamp=original["reviewed"])
         assert "Select an in-workspace file" in escaped["result"]["Err"], escaped
         git(remote, "add", "--", "project/unrelated.txt")
-        review(forward, project, epoch, selected="review.txt",
+        review(socket_path, project, epoch, selected="review.txt",
                update={"hunk": {"index": 1, "preview": original["patch"]}}, stamp=original["reviewed"])
         assert "remote second hunk" in git(remote, "show", ":project/review.txt")
         assert "REMOTE-OWNER-GIT-DIFF" not in git(remote, "show", ":project/review.txt")
         assert git(remote, "show", ":project/unrelated.txt") == "separate staged change\n"
-        staged_hunk = review(forward, project, epoch, scope="staged", selected="review.txt")
-        review(forward, project, epoch, scope="staged", selected="review.txt",
+        staged_hunk = review(socket_path, project, epoch, scope="staged", selected="review.txt")
+        review(socket_path, project, epoch, scope="staged", selected="review.txt",
                update={"hunk": {"index": 0, "preview": staged_hunk["patch"]}}, stamp=staged_hunk["reviewed"])
         assert git(remote, "show", ":project/review.txt") == seed
         assert (project / "review.txt").read_text() == source
 
-        first = review(forward, project, epoch, selected="review.txt")
+        first = review(socket_path, project, epoch, selected="review.txt")
         git(remote, "switch", "-qc", "same-commit-branch")
-        stale = workspace_request(forward, project, epoch, selected="review.txt", update="file", stamp=first["reviewed"])
+        stale = workspace_request(socket_path, project, epoch, selected="review.txt", update="file", stamp=first["reviewed"])
         assert "changed. Refresh" in stale["result"]["Err"], stale
-        current = review(forward, project, epoch, selected="review.txt")
+        current = review(socket_path, project, epoch, selected="review.txt")
         index_lock = remote / ".git/index.lock"
         index_lock.touch(exist_ok=False)
         try:
-            busy = workspace_request(forward, project, epoch, selected="review.txt", update="file", stamp=current["reviewed"])
+            busy = workspace_request(socket_path, project, epoch, selected="review.txt", update="file", stamp=current["reviewed"])
             assert "Git is updating" in busy["result"]["Err"]
         finally:
             index_lock.unlink()
-        review(forward, project, epoch, selected="review.txt", update="file", stamp=current["reviewed"])
+        review(socket_path, project, epoch, selected="review.txt", update="file", stamp=current["reviewed"])
         assert git(remote, "show", ":project/review.txt") == source
-        staged = review(forward, project, epoch, scope="staged", selected="review.txt")
+        staged = review(socket_path, project, epoch, scope="staged", selected="review.txt")
         working = source + "edited after the staged preview\n"
         (project / "review.txt").write_text(working)
-        review(forward, project, epoch, scope="staged", selected="review.txt", update="file", stamp=staged["reviewed"])
+        review(socket_path, project, epoch, scope="staged", selected="review.txt", update="file", stamp=staged["reviewed"])
         assert git(remote, "show", ":project/review.txt") == seed
         assert (project / "review.txt").read_text() == working
         assert git(remote, "show", ":project/unrelated.txt") == "separate staged change\n"
@@ -150,12 +127,12 @@ def verify(build, output):
         removed.unlink()
         for changed, mode in [(binary_path, "100755"), (link, "120000"), (removed, None)]:
             path = changed.name
-            state = review(forward, project, epoch, selected=path)
-            review(forward, project, epoch, selected=path, update="file", stamp=state["reviewed"])
+            state = review(socket_path, project, epoch, selected=path)
+            review(socket_path, project, epoch, selected=path, update="file", stamp=state["reviewed"])
             entry = git(remote, "--literal-pathspecs", "ls-files", "--stage", "--", f"project/{path}")
             assert entry.startswith(mode) if mode is not None else not entry, entry
-            state = review(forward, project, epoch, scope="staged", selected=path)
-            review(forward, project, epoch, scope="staged", selected=path, update="file", stamp=state["reviewed"])
+            state = review(socket_path, project, epoch, scope="staged", selected=path)
+            review(socket_path, project, epoch, scope="staged", selected=path, update="file", stamp=state["reviewed"])
         assert binary_path.read_bytes() == b"\x00binary edit\x00"
         assert os.readlink(link) == "../outside.txt"
         assert not removed.exists() and git(remote, "show", ":project/remove.txt") == "tracked before deletion\n"
@@ -183,14 +160,14 @@ def verify(build, output):
             entered.unlink(missing_ok=True)
             release.unlink(missing_ok=True)
             (project / "gated.txt").write_text("reviewed gated edit\n")
-            sealed = review(forward, project, epoch, selected="gated.txt")
+            sealed = review(socket_path, project, epoch, selected="gated.txt")
             operation = {"version": 1, "operation": {"type": "git_review", "engine": epoch, "query": {
                 "workspace": str(project), "scope": "unstaged", "selected": "gated.txt",
                 "update_index": "file", "reviewed": sealed["reviewed"],
             }}}
             with socket.socket(socket.AF_UNIX) as peer:
                 peer.settimeout(8)
-                peer.connect(str(forward))
+                peer.connect(str(socket_path))
                 peer.sendall(json.dumps(operation).encode() + b"\n")
                 wait(entered.exists, owner, "Git mutation holding its shadow index")
                 assert index_lock.is_file()
@@ -209,47 +186,44 @@ def verify(build, output):
         (project / "gated.txt").write_text("original\n")
         print("PASS: a concurrent working-tree edit and a disconnected reviewer both prevented publication.")
 
-        binary = build / "kraken"
-        if not os.environ.get("KRAKEN_SSH_GIT_UNBUNDLED"):
-            app = root / "Kraken Git Fixture.app"
-            binary = app / "Contents/MacOS/kraken"
-            binary.parent.mkdir(parents=True)
-            (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
-                "CFBundleExecutable": "kraken", "CFBundleIdentifier": "com.kraken.ssh-git-fixture",
-                "CFBundleName": "Kraken Git Fixture", "CFBundlePackageType": "APPL",
-            }))
-            subprocess.run(["/bin/cp", "-c", build / "kraken", binary], check=True)
-            subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", app], check=True)
-        sandbox = ["/usr/bin/sandbox-exec", "-p",
-                   f'(version 1)(allow default)(deny file-read-data (subpath "{remote}"))']
-        denied = subprocess.run([*sandbox, "/bin/cat", project / "review.txt"], capture_output=True)
-        assert denied.returncode != 0 and b"Operation not permitted" in denied.stderr
-        picture = output / "ssh-git-review.png"
-        result = subprocess.run([*sandbox, binary, "--ssh-host", "fixture-ssh", "--ssh-config", config,
-                                 "--workspace", project, "--owner-socket", socket_path, "--snapshot", picture],
-                                env=dict(mac_git, CODEX_CLIENT_VISUAL_FIXTURE="1",
-                                         CODEX_CLIENT_SNAPSHOT_VIEW="ssh-git-review",
-                                         CODEX_CLIENT_SNAPSHOT_APPEARANCE="dark"),
-                                capture_output=True, text=True, timeout=28)
-        (output / "native-viewer.log").write_text(result.stderr)
-        assert result.returncode == 0 and picture.is_file(), result.stderr
-        print("PASS: AppKit showed the SSH owner and its verified diff while Mac Git saw a different repository.")
+        if not owner_only:
+            binary = build / "kraken"
+            if not os.environ.get("KRAKEN_GIT_UNBUNDLED"):
+                app = root / "Kraken Git Fixture.app"
+                binary = app / "Contents/MacOS/kraken"
+                binary.parent.mkdir(parents=True)
+                (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                    "CFBundleExecutable": "kraken", "CFBundleIdentifier": "com.kraken.paired-git-fixture",
+                    "CFBundleName": "Kraken Git Fixture", "CFBundlePackageType": "APPL",
+                }))
+                subprocess.run(["/bin/cp", "-c", build / "kraken", binary], check=True)
+                subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", app], check=True)
+            sandbox = ["/usr/bin/sandbox-exec", "-p",
+                       f'(version 1)(allow default)(deny file-read-data (subpath "{remote}"))']
+            denied = subprocess.run([*sandbox, "/bin/cat", project / "review.txt"], capture_output=True)
+            assert denied.returncode != 0 and b"Operation not permitted" in denied.stderr
+            picture = output / "paired-git-review.png"
+            result = subprocess.run([*sandbox, binary, "--remote-host", "fixture-owner", "--owner-link", link,
+                                     "--workspace", project, "--snapshot", picture],
+                                    env=dict(mac_git, CODEX_CLIENT_VISUAL_FIXTURE="1",
+                                             CODEX_CLIENT_SNAPSHOT_VIEW="paired-git-review",
+                                             CODEX_CLIENT_SNAPSHOT_APPEARANCE="dark"),
+                                    capture_output=True, text=True, timeout=28)
+            (output / "native-viewer.log").write_text(result.stderr)
+            assert result.returncode == 0 and picture.is_file(), result.stderr
+            print("PASS: AppKit showed the paired owner and its verified diff while Mac Git saw a different repository.")
 
+        managed_link, _ = prepare(root / "managed-pairing")
         managed_socket = root / "managed.sock"
         managed_owner = start(stack, [build / "kraken-server", "--workspace", project, "--managed-workspace",
-                                      "--control-socket", managed_socket, "--codex", tests / "fake_server.py",
+                                      "--control-socket", managed_socket, "--owner-link", root / "managed-pairing/server.json",
+                                      "--codex", tests / "fake_server.py",
                                       "--claude", "/usr/bin/false"], output / "managed-owner.log", cwd=root, env=mac_git)
-        wait(managed_socket.exists, managed_owner, "managed workspace owner socket")
-        managed_forward = root / "managed-forward.sock"
-        inspector = start(stack, ["/usr/bin/ssh", "-N", "-T", "-F", config,
-                                  "-L", f"{managed_forward}:{managed_socket}", "-o", "BatchMode=yes",
-                                  "-o", "StrictHostKeyChecking=yes", "-o", "ExitOnForwardFailure=yes",
-                                  "-o", "StreamLocalBindMask=0177", "fixture-ssh"], output / "managed-forward.log")
-        wait(managed_forward.exists, inspector, "managed SSH forward")
-        identity = request(managed_forward, "owner_hello", workspace=str(project))
+        wait_paired(managed_owner, output / "managed-owner.log")
+        identity = request(managed_socket, "owner_hello", workspace=str(project))
         assert identity["type"] == "inspection_owner", identity
         engine = identity["engine"]
-        rpc = lambda kind, **params: request(managed_forward, kind, engine=engine, **params)
+        rpc = lambda kind, **params: request(managed_socket, kind, engine=engine, **params)
         denied = {"type": "inspection_only"}
         assert rpc("open_terminal", workspace=str(project), rows=24, cols=80) == denied
         assert rpc("workspace_transfer", workspace=str(project), transfer={"step": "inspect"}) == denied
@@ -262,13 +236,13 @@ def verify(build, output):
         file_outside = rpc("read_workspace_file", workspace=str(project), reference={"path": "../outside.txt", "line": None})
         assert "Err" in file_outside["result"], file_outside
         assert rpc("git_status", workspace=str(remote)) == {"type": "wrong_workspace"}
-        inspected = review(managed_forward, project, engine, selected="review.txt")
+        inspected = review(managed_socket, project, engine, selected="review.txt")
         query = {"workspace": str(project), "scope": "unstaged", "selected": "review.txt",
                  "update_index": "file", "reviewed": inspected["reviewed"]}
         assert rpc("git_review", query=query) == denied
         assert rpc("apply_reviewed_git", query=dict(query, reviewed=None)) == denied
         assert rpc("apply_reviewed_git", query=dict(query, workspace=str(remote))) == {"type": "wrong_workspace"}
-        assert request(managed_forward, "apply_reviewed_git", engine="stale", query=query) == {"type": "engine_changed"}
+        assert request(managed_socket, "apply_reviewed_git", engine="stale", query=query) == {"type": "engine_changed"}
         before_index = git(remote, "show", ":project/review.txt")
         working = (project / "review.txt").read_text()
         newer = working + "new edit after review\n"
@@ -276,12 +250,12 @@ def verify(build, output):
         stale = rpc("apply_reviewed_git", query=query)
         assert "changed. Refresh" in stale["result"]["Err"], stale
         assert git(remote, "show", ":project/review.txt") == before_index
-        fresh = review(managed_forward, project, engine, selected="review.txt")
+        fresh = review(managed_socket, project, engine, selected="review.txt")
         staged = rpc("apply_reviewed_git", query=dict(query, reviewed=fresh["reviewed"]))
         assert "Ok" in staged["result"], staged
         assert git(remote, "show", ":project/review.txt") == newer
         assert (project / "review.txt").read_text() == newer
-        staged_review = review(managed_forward, project, engine, scope="staged", selected="review.txt")
+        staged_review = review(managed_socket, project, engine, scope="staged", selected="review.txt")
         undone = rpc("apply_reviewed_git", query=dict(query, scope="staged", reviewed=staged_review["reviewed"]))
         assert "Ok" in undone["result"] and git(remote, "show", ":project/review.txt") == before_index, undone
         assert (project / "review.txt").read_text() == newer
@@ -289,7 +263,7 @@ def verify(build, output):
                            ("control.txt", b"color\x1b[31m\n")]:
             candidate = project / name
             candidate.write_bytes(data)
-            incomplete = review(managed_forward, project, engine, selected=name)
+            incomplete = review(managed_socket, project, engine, selected=name)
             assert incomplete.get("reviewed") is None, incomplete["patch"][:300]
             refused = rpc("apply_reviewed_git", query=dict(query, selected=name, reviewed="f" * 64))
             assert "complete text diff" in refused["result"]["Err"], refused
@@ -297,22 +271,22 @@ def verify(build, output):
             candidate.unlink()
         print("PASS: managed scope allowed inspection and exact reviewed Git changes, and refused direct writes, shell, account access and stale reviews.")
 
+        if owner_only:
+            return
         picture = output / "managed-git-review.png"
-        result = subprocess.run([*sandbox, binary, "--ssh-host", "fixture-ssh", "--ssh-config", config,
-                                 "--workspace", project, "--owner-socket", managed_socket, "--snapshot", picture],
+        result = subprocess.run([*sandbox, binary, "--remote-host", "fixture-owner", "--owner-link", managed_link,
+                                 "--workspace", project, "--snapshot", picture],
                                 env=dict(mac_git, CODEX_CLIENT_VISUAL_FIXTURE="1",
-                                         CODEX_CLIENT_SNAPSHOT_VIEW="ssh-git-review",
+                                         CODEX_CLIENT_SNAPSHOT_VIEW="paired-git-review",
                                          CODEX_CLIENT_SNAPSHOT_APPEARANCE="dark"),
                                 capture_output=True, text=True, timeout=28)
         (output / "managed-native-viewer.log").write_text(result.stderr)
         assert result.returncode == 0 and picture.is_file(), result.stderr
         assert picture.with_suffix(".approval.png").is_file(), result.stderr
-        assert request(managed_forward, "owner_hello", workspace=str(project)) == identity
+        assert request(managed_socket, "owner_hello", workspace=str(project)) == identity
         assert git(remote, "show", ":project/review.txt") == before_index
         print("PASS: AppKit identified the inspection connection, disabled direct controls and rendered the approval for the exact remote diff.")
 
 
 if __name__ == "__main__":
-    build, destination = (Path(arg).resolve() for arg in sys.argv[1:])
-    destination.mkdir(parents=True)
-    verify(build, destination)
+    run_fixture(verify)

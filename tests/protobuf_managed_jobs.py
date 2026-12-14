@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify managed SSH jobs and worktree edits from the native Mac viewer."""
+"""Verify managed jobs and worktree edits from the native Mac viewer."""
 
 from contextlib import ExitStack
 import hashlib
@@ -7,12 +7,11 @@ import json
 import os
 from pathlib import Path
 import secrets
-import socket
 import subprocess
-import sys
 import tempfile
 
-from ssh_workspace import configure_ssh, request, start, wait
+from fixtures.owner_process import request, run_fixture, start, wait, wait_paired
+from fixtures.protobuf_pairing import prepare
 
 
 def private(path, data):
@@ -20,7 +19,7 @@ def private(path, data):
     path.chmod(0o600)
 
 
-def verify(build, output):
+def verify(build, output, owner_only):
     fixtures = Path(__file__).resolve().parent
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp", prefix="kj-")))
@@ -60,51 +59,31 @@ def verify(build, output):
             }))
             routes[workspace] = (root / f"{workspace.name}.sock", config, key)
 
+        link, _ = prepare(root / "pairing")
+
         def owner(workspace, log):
             endpoint, config, _ = routes[workspace]
-            child = start(stack, [build / "kraken-server", "--workspace", workspace,
+            paired = ["--owner-link", root / "pairing/server.json"] if workspace == first else []
+            child = start(stack, [build / "kraken-server", "--workspace", workspace, *paired,
                                   "--control-socket", endpoint, "--managed-workspace", "--managed-jobs", config,
                                   "--codex", fixtures / "fake_server.py", "--claude", "/usr/bin/false"],
                           output / log, env=dict(os.environ, KRAKEN_FIXTURE_PROVIDER_SECRET="synthetic"))
             wait(endpoint.exists, child, "managed job owner")
+            if workspace == first:
+                wait_paired(child, output / log)
             return child
 
         first_owner = owner(first, "alpha.log")
         second_owner = owner(second, "beta.log")
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            configure_ssh(root, listener.getsockname()[1])
-        with (root / "authorized").open("a") as keys:
-            keys.write((root / "wrong.pub").read_text())
-        first_ssh = root / "ssh-alpha"
-        second_ssh = root / "ssh-beta"
-        config = "\n".join(line for line in (root / "trusted").read_text().splitlines()
-                           if "LocalForward " not in line) + "\n"
-        first_ssh.write_text(config)
-        second_ssh.write_text(config.replace(f"IdentityFile {root}/viewer", f"IdentityFile {root}/wrong"))
-        daemon = start(stack, ["/usr/sbin/sshd", "-D", "-e", "-f", root / "sshd"], output / "ssh.log")
-        wait(lambda: "Server listening" in (output / "ssh.log").read_text(), daemon, "SSH server")
-
-        def forward(workspace, config_path, alias):
-            endpoint = root / f"view-{workspace.name}.sock"
-            process = start(stack, ["/usr/bin/ssh", "-N", "-T", "-F", config_path,
-                                     "-L", f"{endpoint}:{routes[workspace][0]}",
-                                     "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                                     "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindMask=0177", alias],
-                            output / f"view-{workspace.name}.log")
-            wait(endpoint.exists, process, "private SSH forward")
-            return endpoint, process
-
-        first_forward, first_view = forward(first, first_ssh, "fixture-ssh")
-        second_forward, _ = forward(second, second_ssh, "fixture-alt")
+        first_socket, second_socket = routes[first][0], routes[second][0]
 
         def hello(endpoint, workspace):
             result = request(endpoint, "owner_hello", workspace=str(workspace))
             assert result["type"] == "inspection_owner", result
             return result["engine"]
 
-        first_epoch = hello(first_forward, first)
-        second_epoch = hello(second_forward, second)
+        first_epoch = hello(first_socket, first)
+        second_epoch = hello(second_socket, second)
         key_a, key_b = routes[first][2], routes[second][2]
 
         def job(endpoint, workspace, epoch, key, step, **fields):
@@ -120,27 +99,25 @@ def verify(build, output):
         def rejected(response, reason):
             assert response["type"] == "managed_job" and reason in response["result"].get("Err", ""), response
 
-        assert job(first_forward, first, first_epoch, key_b, "list") == {"type": "managed_job_denied"}
-        assert job(second_forward, first, second_epoch, key_a, "list") == {"type": "wrong_workspace"}
-        pending = accepted(job(first_forward, first, first_epoch, key_a, "prepare", profile="tests"),
+        assert job(first_socket, first, first_epoch, key_b, "list") == {"type": "managed_job_denied"}
+        assert job(second_socket, first, second_epoch, key_a, "list") == {"type": "wrong_workspace"}
+        pending = accepted(job(first_socket, first, first_epoch, key_a, "prepare", profile="tests"),
                            "review")["review"]
         assert pending["argv"] == [shell, "run-tests.sh"] and not (first / "run-count").exists()
-        rejected(job(first_forward, first, first_epoch, key_a, "approve", id="unknown"), "stale")
-        assert job(first_forward, first, first_epoch, key_b, "approve", id=pending["id"]) == {"type": "managed_job_denied"}
-        rejected(job(second_forward, second, second_epoch, key_b, "approve", id=pending["id"]), "stale")
-        stale = accepted(job(first_forward, first, first_epoch, key_a, "prepare", profile="stale"),
+        rejected(job(first_socket, first, first_epoch, key_a, "approve", id="unknown"), "stale")
+        assert job(first_socket, first, first_epoch, key_b, "approve", id=pending["id"]) == {"type": "managed_job_denied"}
+        rejected(job(second_socket, second, second_epoch, key_b, "approve", id=pending["id"]), "stale")
+        stale = accepted(job(first_socket, first, first_epoch, key_a, "prepare", profile="stale"),
                          "review")["review"]
         replaceable.write_text(f"#!{shell}\nexit 1\n")
-        rejected(job(first_forward, first, first_epoch, key_a, "approve", id=stale["id"]), "stale")
+        rejected(job(first_socket, first, first_epoch, key_a, "approve", id=stale["id"]), "stale")
         assert not (first / "run-count").exists()
-        first_view.terminate()
-        first_view.wait(timeout=6)
 
         def native(picture, fields, kind="job"):
             picture.with_suffix(f".{kind}.json").write_text(json.dumps({"key": str(root / "alpha.key"), **fields}))
             viewer = subprocess.run(
-                [build / "kraken", "--ssh-host", "fixture-ssh", "--ssh-config", first_ssh,
-                 "--workspace", first, "--owner-socket", routes[first][0], "--snapshot", picture],
+                [build / "kraken", "--remote-host", "fixture-owner", "--owner-link", link,
+                 "--workspace", first, "--snapshot", picture],
                 env=dict(os.environ, CODEX_CLIENT_VISUAL_FIXTURE="1",
                          CODEX_CLIENT_SNAPSHOT_VIEW="managed-job" if kind == "job" else "managed-file-edit",
                          CODEX_CLIENT_SNAPSHOT_APPEARANCE="dark"),
@@ -149,43 +126,47 @@ def verify(build, output):
             picture.with_suffix(".log").write_text(viewer.stdout + viewer.stderr)
             assert viewer.returncode == 0 and picture.is_file(), viewer.stderr
 
-        review_picture = output / "managed-job-review.png"
-        native(review_picture, {"profile": "tests"})
-        job_id = review_picture.with_suffix(".receipt").read_text()
-        wait((first / "run-count").exists, first_owner, "test job starting after Mac approval")
+        if not owner_only:
+            review_picture = output / "managed-job-review.png"
+            native(review_picture, {"profile": "tests"})
+            job_id = review_picture.with_suffix(".receipt").read_text()
+        else:
+            job_id = pending["id"]
+            accepted(job(first_socket, first, first_epoch, key_a, "approve", id=job_id), "run")
+        wait((first / "run-count").exists, first_owner, "approved job started")
         assert (first / "run-count").read_text() == "started\n"
         assert not (first / "finish-tests").exists()
-        assert job(second_forward, second, second_epoch, key_a, "read", id=job_id) == {"type": "managed_job_denied"}
-        rejected(job(second_forward, second, second_epoch, key_b, "read", id=job_id), "unavailable")
+        assert job(second_socket, second, second_epoch, key_a, "read", id=job_id) == {"type": "managed_job_denied"}
+        rejected(job(second_socket, second, second_epoch, key_b, "read", id=job_id), "unavailable")
         assert second_owner.poll() is None
         (first / "finish-tests").touch()
 
-        loopback = routes[first][0]
         def completed():
-            run = accepted(job(loopback, first, first_epoch, key_a, "read", id=job_id), "run")["job"]
+            run = accepted(job(first_socket, first, first_epoch, key_a, "read", id=job_id), "run")["job"]
             return run if run["status"] != "running" else None
 
         run = wait(completed, first_owner, "approved test job completion after viewer quit")
         assert run["status"] == "succeeded" and run["output"] == "Running project tests\nAll project tests passed\n", run
-        assert accepted(job(loopback, first, first_epoch, key_a, "approve", id=job_id), "run")["job"] == run
+        assert accepted(job(first_socket, first, first_epoch, key_a, "approve", id=job_id), "run")["job"] == run
         assert (first / "run-count").read_text() == "started\n"
         assert (first / "run-count").stat().st_mode & 0o077 == 0
         first_owner.terminate()
         first_owner.wait(timeout=8)
         restarted = owner(first, "alpha-restarted.log")
-        assert hello(loopback, first) != first_epoch
-        native(output / "managed-job-result.png", {"id": job_id})
-        epoch = hello(loopback, first)
-        timeout = accepted(job(loopback, first, epoch, key_a, "prepare", profile="timeout"), "review")["review"]
-        accepted(job(loopback, first, epoch, key_a, "approve", id=timeout["id"]), "run")
+        assert hello(first_socket, first) != first_epoch
+        if not owner_only:
+            native(output / "managed-job-result.png", {"id": job_id})
+        epoch = hello(first_socket, first)
+        timeout = accepted(job(first_socket, first, epoch, key_a, "prepare", profile="timeout"), "review")["review"]
+        accepted(job(first_socket, first, epoch, key_a, "approve", id=timeout["id"]), "run")
 
         def timed_out():
-            run = accepted(job(loopback, first, epoch, key_a, "read", id=timeout["id"]), "run")["job"]
+            run = accepted(job(first_socket, first, epoch, key_a, "read", id=timeout["id"]), "run")["job"]
             return run if run["status"] != "running" else None
 
         assert wait(timed_out, restarted, "job timeout")["status"] == "timed_out"
-        long_run = accepted(job(loopback, first, epoch, key_a, "prepare", profile="interrupt"), "review")["review"]
-        accepted(job(loopback, first, epoch, key_a, "approve", id=long_run["id"]), "run")
+        long_run = accepted(job(first_socket, first, epoch, key_a, "prepare", profile="interrupt"), "review")["review"]
+        accepted(job(first_socket, first, epoch, key_a, "approve", id=long_run["id"]), "run")
         path = first / "shutdown-pid"
         pid = wait(lambda: int(path.read_text()) if path.exists() and path.stat().st_size else None,
                    restarted, "long job startup")
@@ -198,11 +179,12 @@ def verify(build, output):
         else:
             raise AssertionError("the owner left its job process running after shutdown")
         stable = owner(first, "alpha-shutdown-recovered.log")
-        epoch = hello(loopback, first)
-        ending = accepted(job(loopback, first, epoch, key_a, "read", id=long_run["id"]), "run")["job"]
+        epoch = hello(first_socket, first)
+        ending = accepted(job(first_socket, first, epoch, key_a, "read", id=long_run["id"]), "run")["job"]
         assert ending["status"] == "interrupted" and stable.poll() is None, ending
         print("PASS: only the matching project key could list, approve or read a job; stale reviews were refused.")
-        print("PASS: AppKit reviewed and approved an exact command, the Mac quit before completion, and a new SSH viewer reopened the saved result after owner restart.")
+        if not owner_only:
+            print("PASS: the paired Mac approved the command, quit and reopened the saved result after owner restart.")
         print("PASS: approval retries reused the same receipt, provider environment stayed out of the command, and timeout and owner shutdown reaped their jobs.")
 
         def edit(endpoint, workspace, epoch, key, step, **fields):
@@ -210,7 +192,7 @@ def verify(build, output):
                            key=key, edit=dict(step=step, **fields))
 
         def change(step, **fields):
-            return edit(loopback, first, epoch, key_a, step, **fields)
+            return edit(first_socket, first, epoch, key_a, step, **fields)
 
         def approved(response, kind):
             assert response["type"] == "managed_edit" and "Ok" in response["result"], response
@@ -235,9 +217,9 @@ def verify(build, output):
         for path in ["link.txt", "folder-link/outside.txt", "hardlink.txt"]:
             bad = change("read", path=path)
             assert "Err" in bad["result"], bad
-        assert edit(second_forward, first, second_epoch, key_b, "read", path="notes.txt") == {"type": "wrong_workspace"}
-        refused(edit(second_forward, second, second_epoch, key_b, "read", path="outside.txt"), "disabled")
-        assert edit(loopback, first, epoch, key_b, "read", path="notes.txt") == {"type": "managed_job_denied"}
+        assert edit(second_socket, first, second_epoch, key_b, "read", path="notes.txt") == {"type": "wrong_workspace"}
+        refused(edit(second_socket, second, second_epoch, key_b, "read", path="outside.txt"), "disabled")
+        assert edit(first_socket, first, epoch, key_b, "read", path="notes.txt") == {"type": "managed_job_denied"}
 
         base = approved(change("read", path="notes.txt"), "file")
         notes.write_text("A newer server edit.\n")
@@ -266,6 +248,9 @@ def verify(build, output):
         refused(change("approve", id=collision["id"]), "changed")
         assert (first / "collision.txt").read_text() == "Created by another editor.\n"
 
+        if owner_only:
+            print("PASS: the owner verified stale edits, creation collisions, link escapes, wrong keys and duplicate approval.")
+            return
         notes.write_text("Run checks before pushing.\n")
         preview_only = output / "managed-file-edit-cancelled.png"
         native(preview_only, {"path": "notes.txt", "replacement": "Run all checks before pushing.\n",
@@ -281,6 +266,4 @@ def verify(build, output):
 
 
 if __name__ == "__main__":
-    build, output = (Path(arg).resolve() for arg in sys.argv[1:])
-    output.mkdir(parents=True)
-    verify(build, output)
+    run_fixture(verify)

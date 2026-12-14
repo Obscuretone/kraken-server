@@ -1,6 +1,6 @@
 # Pair your first device
 
-**v0.1.0-alpha.1 · Use at your own risk.** Work from a separate OS account on a private network with an empty test folder. Providers can run commands and change files with the permissions of the account running them. A folder picker is no security boundary.
+**v0.1.0-alpha.2 · Use at your own risk.** Work from a separate OS account on a private network with an empty test folder. Providers can run commands and change files with the permissions of the account running them. A folder picker is no security boundary.
 
 The **owner** runs the provider and keeps the chat. A **Mac** can link directly. A **gateway** acts as a client of the owner and gives a signed-in, individually approved **phone or browser** access to that workspace. One owner can have many paired clients. Each gets a separate credential.
 
@@ -70,7 +70,7 @@ Linking leaves configuration sharing off. **Sync Shared Configuration…** is a 
 
 ## 5. Pair a gateway or a terminal client
 
-To connect a phone, first issue a separate code on the owner with `./kraken-link invite "$O" "Studio gateway"`. On the gateway machine run the following. For the remote-only Mac option in step 4, use the Mac’s code on the Mac instead.
+For a phone, use the Linux kit on the same private host as nginx. Run the gateway steps as its dedicated `kraken-gateway` user. First issue a separate code on the owner with `./kraken-link invite "$O" "Studio gateway"`. On the gateway machine run the following. For the remote-only Mac option in step 4, use the Mac’s code on the Mac instead.
 
 ~~~sh
 cd "$HOME/kraken-alpha-kit"
@@ -82,6 +82,10 @@ unset PIN
 ~~~
 
 Paste the code when asked. The prompt hides it. Expect `Paired via pinned TLS` and a 64-character device ID. Confirm that ID in the owner’s `devices` list. The `$L` directory contains a private credential. Never share it or reuse one directory across clients. `join` creates no desktop picker entry.
+
+**If pairing stops halfway**, leave the directory private. A lost reply can leave a valid device on the owner even if this computer has no usable profile. In owner terminal B, run `./kraken-link devices "$O"`. If you can identify the unused invitation or grant for this attempt, run `./kraken-link disown "$O"`, verify the full ID in the picker and confirm removal. Check for `revoked`. If two entries look alike, follow [the recovery guide](RECOVERY.md) before removing anything.
+
+Issue a fresh invitation. On the client, repeat the commands above with a new path such as `L="$HOME/.kraken-studio-link-2"`. Use that same path in the following steps. A cancellation at the hidden prompt or a fingerprint mismatch sends no code to the owner.
 
 To review a code offline, use `./kraken-link inspect --pin "$PIN"` before `join`, while `PIN` is still set. Inspection checks the supplied fingerprint against the code. Only the owner can validate its lifetime and complete enrollment. Both `invite` and `join` accept `--file` for a private invitation file. Use mode 0600 inside a 0700 directory and remove it after use.
 

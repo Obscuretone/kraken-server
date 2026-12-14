@@ -474,7 +474,7 @@ mod tests {
         let transfer = Transfer {
             thread: new_session_id()?, id: new_session_id()?, provider: "openai".into(),
             source_workspace: "/mac".into(), source_epoch: new_session_id()?,
-            destination_owner: "ssh:fixture".into(), destination_workspace: "/remote".into(),
+            destination_owner: "paired:fixture".into(), destination_workspace: "/remote".into(),
             destination_epoch: new_session_id()?, manifest_sha256: [1; 32], destination_key: None, control: None,
         };
         assert!(store.released_to(&transfer.thread)?.is_none());

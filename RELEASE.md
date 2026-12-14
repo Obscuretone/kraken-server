@@ -1,4 +1,4 @@
-# Verifying v0.1.0-alpha.1
+# Verifying v0.1.0-alpha.2
 
 This is a source release for private, single-owner experiments. It ships no binary, signing identity, login service, configured network or provider credentials. The development snapshots do not share history with any earlier private build. Use the [README](README.md) to obtain all four sources.
 
@@ -18,6 +18,8 @@ From the four-folder parent, after populating the dependencies, run the followin
 
 ~~~sh
 python3 -B kraken-server/linking/tests/checksums.py
+python3 -B kraken-server/linking/tests/edge.py
+python3 -B kraken-server/linking/tests/join-recovery.py
 cargo test --locked --offline --manifest-path kraken-server/Cargo.toml --lib -- \
   device_access::tests owner_link::pairing::tests profile_sync::tests transcript::markdown::tests
 cargo test --locked --offline --manifest-path kraken-server/Cargo.toml --test client_protocol
@@ -38,6 +40,30 @@ xcrun swiftc -parse-as-library kraken-iphone/ios/Kraken/WorkspaceLease.swift \
 ~~~
 
 See the other repositories for the iPhone build and deterministic web regeneration. Before distributing sources, inspect every tracked file, scan the complete public histories and archive for secrets and private metadata, audit all three Cargo locks and the web generator lock, review third-party notices and confirm publication rights. Preserve the existing tag. If sources change after publication, use a new version.
+
+## Check the hosted transport
+
+The release checker rejects old forwarding templates. The `edge.py` test runs the setup tool with an empty executable search path and checks the generated nginx configuration, proxy key separation and exclusive listener selection. Use the following Rust tests where local Unix sockets are permitted. They run in the test process with disposable identities and a temporary workspace.
+
+~~~sh
+cargo test --locked --offline --manifest-path kraken-relay/Cargo.toml --bin kraken-sync-dev -- edge_socket:: edge_flow::
+~~~
+
+Check the real owner's private route separately. The test verifies sign-in headers, the Protobuf WebSocket, renewal and two-device revocation at the gateway. It does not connect to a provider or a real identity service.
+
+## Run the owner checks without opening the Mac app
+
+The five fixtures below use temporary workspaces, local owner sockets, fake providers and disposable TLS pairings. The inventory fixture uses a loopback Kubernetes API and requires `kubectl`. Use a private test account with no real provider or cloud credentials. Give each run a new output directory. From the directory containing all four sources, set `KIT` to the absolute path of your newly built Mac kit.
+
+~~~sh
+REPORT=$(mktemp -d)
+for test in artifact git_review managed_jobs terminal cloud_inventory
+do
+  python3 -B "kraken-server/tests/protobuf_$test.py" --owner-only "$KIT/native" "$REPORT/$test" || exit 1
+done
+~~~
+
+These checks exercise owner permissions, files, jobs, inventory and terminal cleanup. They do not test AppKit. With a debug Mac build, omit `--owner-only` and pass the directory containing both debug binaries to include the native viewer. Viewer tests use `--owner-link` and the same certificate-pinned Protobuf connection as the app.
 
 ## Integration tests require an isolated lab
 

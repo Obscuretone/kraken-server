@@ -1796,13 +1796,13 @@ for line in sys.stdin:
             event('turn/started', linked_sidebar_thread, turn=linked_turn)
             event('turn/completed', linked_sidebar_thread, turn={**linked_turn, 'status': 'completed'})
             continue
-        if Path('.ssh-reconnect-fixture').is_file():
+        if Path('.paired-reconnect-fixture').is_file():
             target = packet['params']['threadId']
-            with Path('ssh-submissions.jsonl').open('a') as output:
+            with Path('paired-submissions.jsonl').open('a') as output:
                 print(json.dumps([target, packet['params']['input'][0]['text']]), file=output)
-            emit({'id': ident, 'result': {'turn': {'id': 'ssh-fixture-turn'}}})
-            event('turn/started', target, turn={'id': 'ssh-fixture-turn'})
-            event('turn/completed', target, turn={'id': 'ssh-fixture-turn', 'status': 'completed'})
+            emit({'id': ident, 'result': {'turn': {'id': 'paired-fixture-turn'}}})
+            event('turn/started', target, turn={'id': 'paired-fixture-turn'})
+            event('turn/completed', target, turn={'id': 'paired-fixture-turn', 'status': 'completed'})
             continue
         if packet['params']['threadId'] == thread and Path('.fixture-route-result').is_file():
             assert Path('.fixture-route-result').read_text() == 'match'

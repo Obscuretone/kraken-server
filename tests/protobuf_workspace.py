@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 from fixtures.protobuf_pairing import prepare
-from ssh_workspace import start, wait
+from fixtures.owner_process import start, wait
 
 
 def verify(build, output):

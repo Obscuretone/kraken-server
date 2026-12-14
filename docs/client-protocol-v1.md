@@ -13,7 +13,7 @@ One WebSocket carries requests, replies and events for the selected installation
 
 All IDs and pagination cursors are opaque nonempty strings. Request IDs are client-generated and unique within a connection. Every decoded v1 request gets one correlated `reply` or `error`. A v1 request with a usable `request_id` and malformed command gets `invalid_request`, and one with an unknown command type gets `unsupported`. Frames without a usable version or request ID close with `1002`. Error codes are `invalid_request`, `not_found`, `conflict` for stale or conflicting state, `unsupported` for unavailable operations, `unavailable` for temporary dependency failures, and `internal`. `message` is safe for display. Replies may arrive out of request order or interleave with events. A lost reply leaves the command outcome unknown. A request ID does not provide idempotency across connections.
 
-### Hosted workspaces in v0.1.0-alpha.1
+### Hosted workspaces in v0.1.0-alpha.2
 
 This deployment profile changes admission for both JSON and Protobuf. Match the
 client, gateway and edge to the same alpha. The v1 envelope is unchanged.

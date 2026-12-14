@@ -10,7 +10,7 @@ import tempfile
 from uuid import uuid4
 
 from fixtures.protobuf_pairing import prepare
-from ssh_workspace import start, wait
+from fixtures.owner_process import start, wait
 
 
 def verify(build, output, case):

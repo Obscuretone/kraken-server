@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise real kubectl and managed SSH owners against a scoped Kubernetes API fixture."""
+"""Exercise real kubectl and paired owners against a scoped Kubernetes API fixture."""
 
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -7,15 +7,14 @@ import json
 import os
 from pathlib import Path
 import shutil
-import socket
 import ssl
 import subprocess
-import sys
 import tempfile
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
-from ssh_workspace import configure_ssh, request, start, wait
+from fixtures.owner_process import request, run_fixture, start, wait, wait_paired
+from fixtures.protobuf_pairing import prepare
 
 
 def private_json(path, value):
@@ -23,7 +22,7 @@ def private_json(path, value):
     path.write_text(json.dumps(value))
 
 
-def verify(build, output):
+def verify(build, output, owner_only):
     kubectl = Path(shutil.which("kubectl")).resolve()
     fixtures = Path(__file__).resolve().parent
     access = []
@@ -94,6 +93,7 @@ def verify(build, output):
 
         config_paths = {}
         owner_paths = {}
+        link, _ = prepare(root / "pairing")
         for project in ["alpha", "beta", "empty"]:
             workspace = root / project
             workspace.mkdir()
@@ -101,6 +101,8 @@ def verify(build, output):
             owner_paths[project] = (workspace, endpoint)
             args = [build / "kraken-server", "--workspace", workspace, "--control-socket", endpoint,
                     "--managed-workspace", "--codex", fixtures / "fake_server.py", "--claude", "/usr/bin/false"]
+            if project == "alpha":
+                args.extend(["--owner-link", root / "pairing/server.json"])
             if project != "empty":
                 kubeconfig = root / f"{project}.kube"
                 config_paths[project] = kubeconfig
@@ -116,6 +118,8 @@ def verify(build, output):
                 args.extend(["--cloud-inventory", config])
             owner = start(stack, args, output / f"{project}.log")
             wait(endpoint.exists, owner, f"{project} workspace owner")
+            if project == "alpha":
+                wait_paired(owner, output / "alpha.log")
 
         workspace, _ = owner_paths["alpha"]
         exposed = workspace / "inventory.kube"
@@ -131,30 +135,15 @@ def verify(build, output):
         assert rejected.returncode != 0 and "outside the inspected workspace" in rejected.stderr, rejected
         exposed.unlink()
 
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            configure_ssh(root, listener.getsockname()[1])
-        trusted = root / "trusted"
-        trusted.write_text("\n".join(line for line in trusted.read_text().splitlines()
-                                     if "LocalForward " not in line) + "\n")
-        daemon = start(stack, ["/usr/sbin/sshd", "-D", "-e", "-f", root / "sshd"], output / "ssh.log")
-        wait(lambda: "Server listening" in (output / "ssh.log").read_text(), daemon, "SSH server")
-
-        def forward(project):
-            workspace, endpoint = owner_paths[project]
-            local = root / f"view-{project}.sock"
-            process = start(stack, ["/usr/bin/ssh", "-N", "-T", "-F", trusted,
-                                     "-L", f"{local}:{endpoint}", "-o", "BatchMode=yes",
-                                     "-o", "StrictHostKeyChecking=yes", "-o", "ExitOnForwardFailure=yes",
-                                     "-o", "StreamLocalBindMask=0177", "fixture-ssh"], output / f"ssh-{project}.log")
-            wait(local.exists, process, "private SSH forward")
+        def identity(project):
+            workspace, local = owner_paths[project]
             hello = request(local, "owner_hello", workspace=str(workspace))
             assert hello["type"] == "inspection_owner", hello
             return local, {"workspace": str(workspace), "engine": hello["engine"]}
 
-        alpha, first = forward("alpha")
-        beta, second = forward("beta")
-        empty, unconfigured = forward("empty")
+        alpha, first = identity("alpha")
+        beta, second = identity("beta")
+        empty, unconfigured = identity("empty")
         for endpoint, fields, project in [(alpha, first, "alpha"), (beta, second, "beta")]:
             response = request(endpoint, "cloud_inventory", **fields)
             assert response == {"type": "cloud_inventory", "result": {"Ok": {
@@ -187,20 +176,21 @@ def verify(build, output):
         refused(["create", "--raw", "/api/v1/namespaces/alpha/services", "-f", "-"], "{}")
         assert [(entry["method"], entry["code"]) for entry in access[-2:]] == [("GET", 403), ("POST", 403)]
 
-        workspace, endpoint = owner_paths["alpha"]
+        (output / "api-access.json").write_text(json.dumps(access, indent=2) + "\n")
+        print("PASS: inventory scope, access checks and write refusal.")
+        if owner_only:
+            return
+        workspace, _ = owner_paths["alpha"]
         picture = output / "cloud-inventory.png"
-        viewer = subprocess.run([build / "kraken", "--ssh-host", "fixture-ssh", "--ssh-config", trusted,
-                                 "--workspace", workspace, "--owner-socket", endpoint, "--snapshot", picture],
+        viewer = subprocess.run([build / "kraken", "--remote-host", "fixture-owner", "--owner-link", link,
+                                 "--workspace", workspace, "--snapshot", picture],
                                 env=dict(os.environ, CODEX_CLIENT_VISUAL_FIXTURE="1",
                                          CODEX_CLIENT_SNAPSHOT_VIEW="popup-cloud-inventory"),
                                 capture_output=True, text=True, timeout=30)
         (output / "viewer.log").write_text(viewer.stdout + viewer.stderr)
         assert viewer.returncode == 0 and picture.is_file(), viewer.stderr
-        (output / "api-access.json").write_text(json.dumps(access, indent=2) + "\n")
+        print("PASS: AppKit presented the paired owner's inventory.")
 
 
 if __name__ == "__main__":
-    build, output = map(lambda path: Path(path).resolve(), sys.argv[1:])
-    output.mkdir(parents=True, exist_ok=True)
-    verify(build, output)
-    print("Verified scoped Kubernetes inventory, SSH provenance, write refusal, and the AppKit preview.")
+    run_fixture(verify)

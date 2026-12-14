@@ -6,7 +6,7 @@ Start on a **trusted** machine. Use the original profile directory and service a
 | --- | --- | --- |
 | iPhone, tablet or browser session | Each gateway that approved that device | All of that device's chats and sockets on this gateway. The ID has 32 lowercase hex characters. |
 | Mac connected directly to an owner | Each owner that paired with the Mac | All connections for that one pairing. The ID has 64 lowercase hex characters. |
-| Gateway computer | Every owner linked through that gateway, plus the private edge | Remove the gateway pairing and rotate the relay SSH key, edge proxy key and exposed sessions. |
+| Gateway computer | Every owner linked through that gateway, plus the private edge | Remove the gateway pairing and rotate the edge proxy key, invalidate exposed sessions and review the local socket permissions. |
 | Unused or misdirected code | Issuing owner | Cancel the named invitation immediately. |
 | One old chat assignment | Current execution owner | Clear the recorded controller. This action leaves other chats, device access, provider records and execution ownership intact. |
 | The only computer running a chat | Isolate that installation, then locate an independent backup | A lost owner may have the only writable copy. Never start two writers from a stale copy. |

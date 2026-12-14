@@ -14,9 +14,9 @@ import tempfile
 import sys
 import tomllib
 
-from linking.verify import checksums, inventory
+from linking.verify import check_edge, checksums, inventory
 
-TAG = "v0.1.0-alpha.1"
+TAG = "v0.1.0-alpha.2"
 ROOT = Path(__file__).resolve().parent.parent
 REPOS = {part: ROOT / ("kraken-" + part) for part in ("server", "relay", "mac", "iphone")}
 SERVER = Path(__file__).resolve().parent
@@ -34,6 +34,21 @@ def git(repo, *args):
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_transport(server, relay):
+    """Catch obsolete connection instructions and executable helper paths before packaging."""
+    import ast
+
+    for path in [server / "linking/kraken-link", *(server / "tests").rglob("*.py")]:
+        require(not path.name.startswith("ssh_"), f"Retired transport fixture: {path.name}")
+        # Match literal executable names, not sandbox policies denying those executables.
+        names = {node.value for node in ast.walk(ast.parse(path.read_text()))
+                 if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        require(not any(re.fullmatch(r"(?:.*/)?(?:ssh|sshd|autossh|ssh-keygen|scp|sftp)|--ssh-(?:host|config)", name)
+                        for name in names), f"Unexpected SSH dependency in {path.name}")
+    page = (relay / "web/sync/app.js").read_text()
+    require(not re.search(r"(?i)\b(?:ssh|autossh)\b", page), "Remove SSH guidance from the web client")
 
 
 def clean_head(repo):
@@ -70,6 +85,8 @@ def snapshot(heads, use_git):
             require(source_files(repo / "engine") == source_files(SERVER), f"{part} engine differs from server")
         cargo = tomllib.loads((repo / "Cargo.toml").read_text())
         require(cargo["dependencies"]["kraken"]["path"] == "engine", f"{part} must build its pinned engine")
+    check_edge(REPOS["relay"] / "deploy")
+    check_transport(REPOS["server"], REPOS["relay"])
     wire = contract()
     require(json.loads((REPOS["iphone"] / "protocol.lock.json").read_text()) == wire,
             "iPhone protocol lock differs. Review the contract and generated bindings before updating it.")

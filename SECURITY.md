@@ -1,6 +1,6 @@
 # Security policy
 
-**Developer alpha · v0.1.0-alpha.1 · Use at your own risk.** Use one test account, disposable data and a private network. Kraken can run commands and change files. Keep production systems and credentials out of this test.
+**Developer alpha · v0.1.0-alpha.2 · Use at your own risk.** Use one test account, disposable data and a private network. Kraken can run commands and change files. Keep production systems and credentials out of this test.
 
 The [security guide](linking/guides/SECURITY.md) covers what each component can access, updates and rollback. For a lost device, [remove its access](linking/guides/RECOVERY.md) on every route. Clearing a single chat assignment leaves its device credential active.
 

@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn remote_workspaces_are_separate_from_local_selection() -> io::Result<()> {
-        let scratch = env::temp_dir().join(format!("kraken-ssh-book-{}", std::process::id()));
+        let scratch = env::temp_dir().join(format!("kraken-paired-book-{}", std::process::id()));
         fs::create_dir(&scratch)?;
         let scratch = scratch.canonicalize()?;
         let file = scratch.join("projects.json");

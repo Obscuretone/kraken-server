@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Verify real PTYs through the private SSH owner socket, including AppKit."""
+"""Verify real PTYs on the owner and through a paired AppKit viewer."""
 
 from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import plistlib
-import signal
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
-import time
 import uuid
 
-from ssh_workspace import configure_ssh, no_process, request, ssh_master, start, wait
+from fixtures.owner_process import no_process, request, run_fixture, start, wait, wait_paired
+from fixtures.protobuf_pairing import prepare
 
 
 class Terminal:
@@ -52,7 +50,7 @@ class Terminal:
         self.socket.close()
 
 
-def verify(build, output):
+def verify(build, output, owner_only):
     fixtures = Path(__file__).resolve().parent
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp", prefix="kr-tty-")))
@@ -61,46 +59,28 @@ def verify(build, output):
         marker = workspace / "remote-terminal.txt"
         marker.write_text("REMOTE-OWNER-PTY-MARKER\n")
         socket_path = root / "owner.sock"
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-        configure_ssh(root, port)
-        ssh_config = root / "terminal-ssh"
-        ssh_config.write_text("\n".join(line for line in (root / "trusted").read_text().splitlines()
-                                      if "LocalForward " not in line) + "\n")
+        link, _ = prepare(root / "pairing")
         env = {name: os.environ[name] for name in ("PATH", "TMPDIR", "LANG") if name in os.environ}
         owner = start(stack, [build / "kraken-server", "--workspace", workspace,
-                              "--control-socket", socket_path, "--codex", fixtures / "fake_server.py",
+                              "--control-socket", socket_path, "--owner-link", root / "pairing/server.json",
+                              "--codex", fixtures / "fake_server.py",
                               "--claude", "/usr/bin/false"], output / "owner.log",
                       cwd=root, env=dict(env, SHELL="/bin/sh", OPENAI_API_KEY="terminal-fixture-only"))
-        wait(socket_path.exists, owner, "workspace owner")
+        wait_paired(owner, output / "owner.log")
         hello = request(socket_path, "owner_hello", workspace=str(workspace))
         epoch = hello["engine"]
-        sshd = start(stack, ["/usr/sbin/sshd", "-D", "-e", "-f", root / "sshd"], output / "sshd.log")
-        wait(lambda: "Server listening" in (output / "sshd.log").read_text(), sshd, "SSH server")
 
-        def connect(name):
-            peer = root / f"{name}.sock"
-            client = start(stack, ["/usr/bin/ssh", "-N", "-T", "-F", ssh_config, "-L", f"{peer}:{socket_path}",
-                                   "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                                   "-o", "UpdateHostKeys=no", "-o", "ExitOnForwardFailure=yes",
-                                   "-o", "StreamLocalBindMask=0177", "fixture-ssh"], output / f"{name}.log")
-            wait(peer.exists, client, f"SSH forward {name}")
-            return client, peer
-
-        first_ssh, first = connect("first")
-        _, second = connect("second")
-        wrong = Terminal(stack, first, root, epoch)
+        wrong = Terminal(stack, socket_path, root, epoch)
         assert wrong.admission == {"type": "wrong_workspace"}, wrong.admission
         wrong.close()
-        invalid = Terminal(stack, first, workspace, epoch, rows=0)
+        invalid = Terminal(stack, socket_path, workspace, epoch, rows=0)
         assert invalid.admission == {"type": "invalid_request"}, invalid.admission
         invalid.close()
-        stale = Terminal(stack, first, workspace, "old-engine")
+        stale = Terminal(stack, socket_path, workspace, "old-engine")
         assert stale.admission == {"type": "engine_changed"}, stale.admission
         stale.close()
-        a = Terminal(stack, first, workspace, epoch)
-        b = Terminal(stack, second, workspace, epoch)
+        a = Terminal(stack, socket_path, workspace, epoch)
+        b = Terminal(stack, socket_path, workspace, epoch)
         assert a.admission == b.admission == {"type": "accepted"}, (a.admission, b.admission)
         a.input("/bin/cat remote-terminal.txt; echo $$ > viewer-a.pid\r")
         a.expect(b"REMOTE-OWNER-PTY-MARKER\r\n")
@@ -124,30 +104,31 @@ def verify(build, output):
 
         submission = {"request_id": str(uuid.uuid4()), "workspace": str(workspace), "thread": "fixture-thread",
                       "text": "Keep this approval for the next viewer.", "model": None, "effort": None}
-        receipt = request(second, "submit", engine=epoch, submission=submission)
+        receipt = request(socket_path, "submit", engine=epoch, submission=submission)
         assert receipt["type"] in ("pending", "accepted"), receipt
         def chat_running():
-            view = request(second, "inspect", engine=epoch, thread="fixture-thread", workspace=str(workspace))
+            view = request(socket_path, "inspect", engine=epoch, thread="fixture-thread", workspace=str(workspace))
             state = view.get("view", {})
             return state.get("running") and state.get("interaction") is not None
         wait(chat_running, owner, "independent chat turn")
-        first_ssh.terminate()
-        first_ssh.wait(timeout=4)
+        a.close()
         wait(lambda: no_process(a_pid) and no_process(second_job), owner, "disconnected shell and foreground job")
         b.send(3)
         b.input("echo viewer-b-still-running; stty size\r")
         b.expect(b"viewer-b-still-running\r\n31 93\r\n")
         assert chat_running()
-        assert request(second, "owner_hello", workspace=str(workspace)) == hello
+        assert request(socket_path, "owner_hello", workspace=str(workspace)) == hello
         b.close()
         wait(lambda: no_process(b_pid), owner, "explicitly closed terminal")
-        print("PASS: two SSH viewers kept separate PTYs. Resize, interrupt and transport teardown passed while the chat stayed active.")
+        print("PASS: two local connections kept separate PTYs. Resize, interrupt and transport teardown passed while the chat stayed active.")
 
+        if owner_only:
+            return
         app = root / "Kraken Terminal Fixture.app"
         binary = app / "Contents/MacOS/kraken"
         binary.parent.mkdir(parents=True)
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleExecutable": "kraken", "CFBundleIdentifier": "com.kraken.ssh-terminal-fixture",
+            "CFBundleExecutable": "kraken", "CFBundleIdentifier": "com.kraken.paired-terminal-fixture",
             "CFBundleName": "Kraken Terminal Fixture", "CFBundlePackageType": "APPL",
         }))
         subprocess.run(["/bin/cp", "-c", build / "kraken", binary], check=True)
@@ -157,31 +138,19 @@ def verify(build, output):
         denied = subprocess.run([*sandbox, "/bin/cat", marker], capture_output=True)
         assert denied.returncode != 0 and b"Operation not permitted" in denied.stderr
         def native_viewer(mode, image):
-            return start(stack, [*sandbox, binary, "--ssh-host", "fixture-ssh", "--ssh-config", ssh_config,
-                                 "--workspace", workspace, "--owner-socket", socket_path,
+            return start(stack, [*sandbox, binary, "--remote-host", "fixture-owner", "--owner-link", link,
+                                 "--workspace", workspace,
                                  "--snapshot", output / image], output / f"{mode}.log",
                          env=dict(env, CODEX_CLIENT_VISUAL_FIXTURE="1", CODEX_CLIENT_SNAPSHOT_VIEW=mode,
                                   CODEX_CLIENT_SNAPSHOT_APPEARANCE="dark"))
 
-        viewer = native_viewer("ssh-terminal", "ssh-terminal.png")
-        wait((output / "ssh-terminal.png").exists, viewer, "native remote Terminal output")
         pid_file = workspace / "native-terminal.pid"
-        wait(pid_file.exists, viewer, "native viewer shell PID")
-        shell_pid = int(pid_file.read_text())
-        _, ssh, _ = wait(lambda: ssh_master(viewer, ssh_config), viewer, "native terminal SSH master")
-        os.kill(ssh, signal.SIGTERM)
-        assert viewer.wait(timeout=16) == 0, (output / "ssh-terminal.log").read_text()
-        assert (output / "ssh-terminal.disconnected.png").is_file()
-        wait(lambda: no_process(shell_pid), owner, "native viewer shell teardown")
-        assert chat_running()
-        print("PASS: AppKit displayed a remote-only file and disabled stale input after SSH disconnected.")
-
-        remaining = Terminal(stack, second, workspace, epoch)
+        remaining = Terminal(stack, socket_path, workspace, epoch)
         assert remaining.admission == {"type": "accepted"}, remaining.admission
-        pid_file.unlink()
-        viewer = native_viewer("ssh-terminal-quit", "ssh-terminal-close.png")
-        assert viewer.wait(timeout=20) == 0, (output / "ssh-terminal-quit.log").read_text()
-        assert (output / "ssh-terminal-close.png").is_file()
+        pid_file.unlink(missing_ok=True)
+        viewer = native_viewer("paired-terminal-quit", "paired-terminal-close.png")
+        assert viewer.wait(timeout=20) == 0, (output / "paired-terminal-quit.log").read_text()
+        assert (output / "paired-terminal-close.png").is_file()
         wait(lambda: no_process(int(pid_file.read_text())), owner, "shell from normally closed viewer")
         remaining.input("echo remaining-terminal-alive\r")
         remaining.expect(b"\r\nremaining-terminal-alive\r\n")
@@ -189,8 +158,18 @@ def verify(build, output):
         remaining.close()
         print("PASS: normal AppKit quit reaped its PTY while a second viewer and the active chat continued.")
 
+        pid_file.unlink()
+        viewer = native_viewer("paired-terminal", "paired-terminal.png")
+        wait((output / "paired-terminal.png").exists, viewer, "native remote terminal output")
+        shell_pid = int(pid_file.read_text())
+        # Drop the real paired connection by ending this disposable owner.
+        owner.terminate()
+        owner.wait(timeout=8)
+        assert viewer.wait(timeout=16) == 0, (output / "paired-terminal.log").read_text()
+        assert (output / "paired-terminal.disconnected.png").is_file()
+        assert no_process(shell_pid)
+        print("PASS: AppKit blocked stale terminal input after its paired owner went offline.")
+
 
 if __name__ == "__main__":
-    build, output = (Path(arg).resolve() for arg in sys.argv[1:])
-    output.mkdir(parents=True)
-    verify(build, output)
+    run_fixture(verify)

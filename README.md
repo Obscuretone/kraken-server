@@ -1,6 +1,6 @@
 # Kraken
 
-**Developer alpha · v0.1.0-alpha.1 · Use at your own risk.** Use one test account, disposable data and a private network. Kraken can run commands and change files. Keep production systems and credentials out of this test.
+**Developer alpha · v0.1.0-alpha.2 · Use at your own risk.** Use one test account, disposable data and a private network. Kraken can run commands and change files. Keep production systems and credentials out of this test.
 
 Run Codex or Claude Code on one computer and pick up the same conversation on a Mac, iPhone or browser. The owner computer runs the provider and keeps the chat. A direct Mac checks the owner certificate. A phone or browser signs in to your private gateway and waits for you to approve the device.
 
@@ -8,27 +8,27 @@ Run Codex or Claude Code on one computer and pick up the same conversation on a 
 
 1. Build the local kit. The optional rehearsal uses a fake provider and disposable profiles.
 2. [Pair a Mac](linking/guides/START-HERE.md) using a ten-minute, single-use invitation and an independently verified fingerprint.
-3. If you run your own identity provider, [connect an iPhone or browser](linking/guides/GATEWAY.md). You need a private HTTPS edge and an exact account match. No hosted service or app download is included.
+3. If you run your own identity provider, [connect an iPhone or browser](linking/guides/GATEWAY.md). Run nginx and the gateway on one private Linux host. It needs an exact account match and a direct private route to the paired owner. No hosted service or app download is included.
 4. [Disown a test device](linking/guides/RECOVERY.md) while it is offline. Verify that your trusted client can still open the conversation.
 
 ## Get the matching sources
 
-Use the combined `kraken-v0.1.0-alpha.1-source.zip` release asset or all four tagged repositories. The automatic source download for a single repository leaves out its submodules. Check a downloaded archive’s SHA-256 against a trusted copy before you extract it. If you have the combined archive, unpack it and skip the clone commands.
+Use the combined `kraken-v0.1.0-alpha.2-source.zip` release asset or all four tagged repositories. The automatic source download for a single repository leaves out its submodules. Check a downloaded archive’s SHA-256 against a trusted copy before you extract it. If you have the combined archive, unpack it and skip the clone commands.
 
 ~~~sh
 mkdir kraken-alpha && cd kraken-alpha
 for part in server mac relay iphone; do
-  git clone --branch v0.1.0-alpha.1 --recurse-submodules \
+  git clone --branch v0.1.0-alpha.2 --recurse-submodules \
     "https://github.com/Obscuretone/kraken-$part.git" || break
 done
 ~~~
 
 | Repository | Responsibility | What ties it to this release |
 | --- | --- | --- |
-| [kraken-server](https://github.com/Obscuretone/kraken-server/tree/v0.1.0-alpha.1) | Owner, provider processes, pairing, history and shared Rust library | Canonical [v1 protocol](docs/client-protocol-v1.md) and release verifier |
-| [kraken-mac](https://github.com/Obscuretone/kraken-mac/tree/v0.1.0-alpha.1) | Native desktop app | `engine` submodule at the server commit |
-| [kraken-relay](https://github.com/Obscuretone/kraken-relay/tree/v0.1.0-alpha.1) | Trusted gateway, web client and HTTPS templates | Same `engine` commit and packaged web binding |
-| [kraken-iphone](https://github.com/Obscuretone/kraken-iphone/tree/v0.1.0-alpha.1) | SwiftUI app | `protocol.lock.json`, generated Swift binding and exact SwiftProtobuf release |
+| [kraken-server](https://github.com/Obscuretone/kraken-server/tree/v0.1.0-alpha.2) | Owner, provider processes, pairing, history and shared Rust library | Canonical [v1 protocol](docs/client-protocol-v1.md) and release verifier |
+| [kraken-mac](https://github.com/Obscuretone/kraken-mac/tree/v0.1.0-alpha.2) | Native desktop app | `engine` submodule at the server commit |
+| [kraken-relay](https://github.com/Obscuretone/kraken-relay/tree/v0.1.0-alpha.2) | Trusted gateway, web client and HTTPS templates | Same `engine` commit and packaged web binding |
+| [kraken-iphone](https://github.com/Obscuretone/kraken-iphone/tree/v0.1.0-alpha.2) | SwiftUI app | `protocol.lock.json`, generated Swift binding and exact SwiftProtobuf release |
 
 ## Build on your computer
 
