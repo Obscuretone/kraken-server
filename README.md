@@ -4,6 +4,25 @@
 
 Run Codex or Claude Code on one computer and pick up the same conversation on a Mac, iPhone or browser. The owner computer runs the provider and keeps the chat. A direct Mac checks the owner certificate. A phone or browser signs in to your private gateway and waits for you to approve the device.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/chat-dark.png">
+  <img src="docs/screenshots/chat-light.png" alt="Kraken for Mac showing a sample Codex chat, the TypeScript fix for archived notes and the command to test it.">
+</picture>
+
+*Kraken for Mac shows how Codex fixed a search bug in a sample notes app.*
+
+<details>
+<summary>See the iPhone chat and approval prompt</summary>
+
+<p align="center">
+  <img src="docs/screenshots/iphone-chat.png" width="33%" alt="A release notes review in progress with a follow-up ready to steer the current turn or queue for later.">
+  <img src="docs/screenshots/iphone-approval.png" width="53%" alt="A calendar tool asks to create an event. You can allow it once, allow it for the session or decline.">
+</p>
+
+*SwiftUI previews of the iPhone app with sample data.*
+
+</details>
+
 ## What to try first
 
 1. Build the local kit. The optional rehearsal uses a fake provider and disposable profiles.
