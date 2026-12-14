@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""Set up and recover a self-hosted Kraken alpha. Requires Python 3.11+."""
+import argparse
+import base64
+import binascii
+import getpass
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import ssl
+import stat
+import subprocess
+import sys
+import uuid
+import warnings
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent
+OWNER = "kraken-server"
+GATEWAY = "kraken-sync-dev"
+NETWORKS = tuple(map(ipaddress.ip_network, (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+)))
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def path(value):
+    return Path(value).expanduser().absolute()
+
+
+def clean_env():
+    # Never inherit a developer's gateway routing, debug fixtures or a master key.
+    return {key: value for key, value in os.environ.items()
+            if not key.startswith(("KRAKEN_", "CODEX_CLIENT_", "DYLD_", "LD_PRELOAD"))}
+
+
+def run(*cmd, data=None, output=False, timeout=30):
+    result = subprocess.run(list(map(str, cmd)), text=True, input=data, timeout=timeout,
+                            stdout=subprocess.PIPE if output else None,
+                            env=clean_env(), check=True)
+    return result.stdout
+
+
+def executable(args, name):
+    if args.binaries:
+        base = args.binaries.resolve(strict=True)
+    else:
+        kind = {("Darwin", "arm64"): "native", ("Linux", "x86_64"): "linux"}.get(
+            (platform.system(), platform.machine()))
+        require(kind, "Use an Apple Silicon Mac or x86-64 Linux host.")
+        base = ROOT / kind
+    tool = base / name
+    require(tool.is_file() and not tool.is_symlink() and os.access(tool, os.X_OK),
+            f"Missing executable {tool}. Build a local kit or use --binaries with a trusted build.")
+    if not args.binaries:
+        require((base / "source.json").read_bytes() == (ROOT / "manifest.json").read_bytes(),
+                "Mismatched component manifest. Unpack a clean release.")
+        entries = (ROOT / "SHA256SUMS").read_text().splitlines()
+        with tool.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        require(f"{digest}  {base.name}/{name}" in entries, "Executable checksum mismatch.")
+    return tool
+
+
+def private(item, directory=False):
+    info = item.lstat()
+    shape = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    require(shape and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
+            f"Use a private {'0700 folder' if directory else '0600 file'} owned by this account at {item}.")
+    return item
+
+
+def new_folder(item):
+    require(not item.exists() and not item.is_symlink(), f"Choose a new directory. {item} already exists.")
+    parent = item.parent.resolve(strict=True)
+    item = parent / item.name
+    require(not item.is_relative_to(ROOT), "Keep private state outside the release folder.")
+    item.mkdir(mode=0o700)
+    return private(item, True)
+
+
+def create(item, data):
+    with item.open("x", encoding="utf-8") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    private(item)
+
+
+def save(item, value):
+    create(item, json.dumps(value, indent=2, ensure_ascii=True) + "\n")
+
+
+def read(item):
+    return json.loads(private(item).read_text())
+
+
+def settings(where, role=None):
+    folder = private(where, True).resolve(strict=True)
+    info = read(folder / "profile.json")
+    require(info["format"] == 1 and info["role"] in {"owner", "link", "gateway"}, "Unknown profile.")
+    require(role is None or info["role"] == role, f"Choose a {role} profile.")
+    return folder, info
+
+
+def port(value):
+    n = int(value)
+    if not 1024 <= n <= 65535:
+        raise argparse.ArgumentTypeError("Choose a port from 1024 to 65535.")
+    return n
+
+
+def owner_options(folder, info):
+    config = read(folder / "owner.json")
+    require(config["device_only"] is True, "The owner must use device-only access.")
+    for field in ("certificate", "private_key", "token_file"):
+        entry = Path(config[field])
+        require(entry.parent == folder, "Owner key paths must stay in the owner profile.")
+        private(entry)
+    require(config["installation_id"] == info["installation_id"], "Owner installation ID mismatch.")
+    return ["--owner-link", folder / "owner.json", "--workspace", info["workspace"]]
+
+
+def fingerprint(folder):
+    pem = private(folder / "owner.pem").read_text(encoding="ascii")
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
+
+def describe(folder, info):
+    owner_options(folder, info)
+    print("Owner        ", info["installation_id"])
+    print("Workspace    ", json.dumps(info["workspace"], ensure_ascii=True))
+    print("Endpoint     ", read(folder / "owner.json")["bind"])
+    print("SHA-256      ", fingerprint(folder))
+
+
+def init(args):
+    addr = ipaddress.IPv4Address(args.bind)
+    require(any(addr in network for network in NETWORKS),
+            "Bind to loopback or a specific private LAN or VPN address. Public and wildcard binds are disabled.")
+    workspace = args.workspace.resolve(strict=True)
+    require(workspace.is_dir(), "Choose an existing workspace directory.")
+    root = args.profile.parent.resolve(strict=True) / args.profile.name
+    require(not root.is_relative_to(workspace), "Keep the owner profile outside its workspace.")
+    require(len(os.fsencode(root / "owner.sock")) < 104, "Choose a shorter owner path for the Unix socket.")
+    directory = new_folder(root)
+    identity = str(uuid.uuid4())
+    info = {"format": 1, "role": "owner", "workspace": str(workspace), "installation_id": identity}
+    config = {"bind": f"{addr}:{args.port}", "installation_id": identity, "device_only": True,
+              "certificate": str(directory / "owner.pem"), "private_key": str(directory / "owner.key"),
+              "token_file": str(directory / "owner.token")}
+    # macOS LibreSSL may otherwise emit a version 1 certificate, which rustls refuses.
+    extension_file = directory / "certificate.conf"
+    create(extension_file, "[req]\ndistinguished_name=subject\nx509_extensions=server\n"
+           "[subject]\n[server]\nbasicConstraints=critical,CA:FALSE\n"
+           "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+           f"subjectAltName=IP:{addr}\n")
+    subprocess.run(["openssl", "req", "-config", str(extension_file), "-x509", "-newkey", "rsa:3072", "-nodes", "-sha256",
+                    "-days", "365", "-subj", f"/CN=kraken-{identity}", "-keyout", config["private_key"],
+                    "-out", config["certificate"]], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                   timeout=45, check=True, env=clean_env())
+    create(directory / "owner.token", secrets.token_hex(32))
+    save(directory / "owner.json", config)
+    save(directory / "profile.json", info)
+    describe(directory, info)
+    print("Owner profile created. No listener has started.")
+
+
+def serve(args):
+    directory, info = settings(args.profile, "owner")
+    owner = executable(args, OWNER)
+    cmd = [owner, *owner_options(directory, info), "--control-socket", directory / "owner.sock"]
+    for flag in ("codex", "claude"):
+        binary = getattr(args, flag)
+        if binary:
+            require(binary.is_file() and os.access(binary, os.X_OK), f"Missing executable for --{flag}.")
+            cmd.extend(["--" + flag, binary])
+    print("Starting owner in the foreground. Press Control-C to stop.", flush=True)
+    os.execve(owner, cmd, clean_env())
+
+
+def invite(args):
+    directory, info = settings(args.profile, "owner")
+    if args.file:
+        private(args.file.parent, True)
+        require(not args.file.exists() and not args.file.is_symlink(), "Choose a new invitation file.")
+    else:
+        require(sys.stdout.isatty(), "Use a private terminal or specify --file in a private directory.")
+    code = run(executable(args, OWNER), "--pair-code", *owner_options(directory, info),
+               "--device-name", args.name, output=True).strip()
+    require(code.startswith("kraken1:"), "Owner did not create a code.")
+    describe(directory, info)
+    print("One use within 10 minutes. Verify the fingerprint over a separate trusted channel.")
+    if args.file:
+        create(args.file, code + "\n")
+        print("Private invitation saved. Delete the file after use.")
+    else:
+        print(code)
+
+
+def invitation(args):
+    if args.file:
+        file = private(args.file)
+        require(file.stat().st_size <= 8194, "Invitation is too long.")
+        code = file.read_text(encoding="ascii").strip()
+    else:
+        require(sys.stdin.isatty(), "Use a private terminal or specify --file with a mode 0600 invitation.")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            code = getpass.getpass("Paste one-use code (hidden) and press Return: ").strip()
+    require(len(code) <= 8192 and re.fullmatch(r"kraken1:[A-Za-z0-9_-]+", code), "Invalid pairing code.")
+    try:
+        raw = code.split(":", 1)[1]
+        public = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+        route = public["route"]
+        require(isinstance(route["pin"], list) and len(route["pin"]) == 32, "Invalid pin.")
+        pin = bytes(route["pin"]).hex()
+        url = urlsplit(route["endpoint"])
+        require(url.scheme == "wss" and url.hostname and not url.username and not url.password
+                and url.path == "/v1/socket" and not url.fragment and not url.query, "Invalid endpoint.")
+        uuid.UUID(route["installation_id"])
+        require(Path(public["workspace"]).is_absolute(), "Invalid workspace.")
+    except (ValueError, TypeError, KeyError, AttributeError, binascii.Error, RecursionError):
+        raise ValueError("Invalid invitation. Get a fresh code from your owner.") from None
+    require(re.fullmatch("[a-fA-F0-9]{64}", args.pin) and secrets.compare_digest(pin, args.pin.lower()),
+            "Fingerprint mismatch. No connection attempted. Verify directly on the owner.")
+    print("Invitation fingerprint matches the value you supplied.")
+    print("Owner        ", route["installation_id"])
+    print("Endpoint     ", json.dumps(route["endpoint"]))
+    print("Workspace    ", json.dumps(public["workspace"]), flush=True)
+    return code, route, public["workspace"]
+
+
+def join(args):
+    code, route, workspace = invitation(args)
+    if args.action == "inspect":
+        return
+    tool = executable(args, OWNER)
+    folder = new_folder(args.profile)
+    link = json.loads(run(tool, "--pair-with", folder / "credentials", data=code + "\n", output=True))
+    require(link["installation_id"] == route["installation_id"] and link["workspace"] == workspace,
+            "Pairing result mismatch. Disown this invitation on the owner.")
+    credential = private(Path(link["config"]))
+    require(credential.parent == folder / "credentials", "Unexpected pairing path.")
+    token = read(credential)["token"]
+    device = token.partition(".")[0]
+    require(re.fullmatch("[a-f0-9]{64}", device), "Unexpected pairing credential.")
+    save(folder / "profile.json", {"format": 1, "role": "link", "device": device, "link": link})
+    print("Paired via pinned TLS. Device ID", device)
+    print("Keep this profile private. Make a different invitation for each client.")
+
+
+def view(args):
+    directory, info = settings(args.profile, "link")
+    link = info["link"]
+    config = private(Path(link["config"]))
+    require(config.parent == private(directory / "credentials", True), "Unexpected link path.")
+    require(read(config)["route"]["installation_id"] == link["installation_id"], "Wrong installation.")
+    require(platform.system() == "Darwin", "This viewer needs an Apple Silicon Mac.")
+    app = ROOT / "Kraken Alpha.app" / "Contents/MacOS/kraken"
+    require(app.is_file() and not app.is_symlink(), "Build a local kit with --mac first.")
+    run(sys.executable, "-B", ROOT / "verify.py", timeout=150)
+    os.execve(app, [app, "--remote-window", "--owner-link", config, "--workspace", link["workspace"]],
+              clean_env())
+
+
+def origin(value):
+    u = urlsplit(value)
+    require(u.scheme == "https" and u.netloc == u.netloc.lower() and u.hostname
+            and len(u.hostname) <= 253
+            and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                    for part in u.hostname.split("."))
+            and value == "https://" + u.hostname + (f":{u.port}" if u.port else ""),
+            "Use a lowercase HTTPS gateway origin without a path, user, fragment or trailing slash.")
+    return value
+
+
+def gateway_init(args):
+    address = origin(args.origin)
+    require(re.fullmatch("[!-~]{1,255}", args.subject) and "," not in args.subject,
+            "Provide the immutable owner subject from ntka without whitespace or commas.")
+    projects, ids, routes = [], set(), set()
+    for key, title, value in args.project:
+        folder, linked = settings(path(value), "link")
+        link = linked["link"]
+        require(re.fullmatch("[a-z][a-z0-9-]{0,47}", key) and key not in ids, "Use a unique lowercase project ID.")
+        require(title.strip() and title.isprintable() and len(title.encode()) <= 120, "Use a short, printable project title.")
+        pairing = private(Path(link["config"]))
+        require(pairing.parent == private(folder / "credentials", True), "Unexpected credentials path.")
+        route = (link["installation_id"], link["workspace"])
+        require(route not in routes and read(pairing)["route"]["installation_id"] == route[0],
+                "Duplicate or mismatched workspace owner.")
+        ids.add(key)
+        routes.add(route)
+        projects.append({"id": key, "title": title, "folder": link["workspace"], "native_history": True,
+                         "linked_owner": {"pairing": str(pairing), "installation_id": route[0]}})
+    directory = new_folder(args.profile)
+    (directory / "state").mkdir(mode=0o700)
+    token = secrets.token_hex(32)
+    create(directory / "proxy.key", token)
+    create(directory / "nginx-proxy-key.conf", f'proxy_set_header X-Kraken-Proxy-Key "{token}";\n')
+    create(directory / "approvals.jsonl", "")
+    save(directory / "workspaces.json", {"projects": projects})
+    save(directory / "profile.json", {"format": 1, "role": "gateway", "origin": address,
+                                      "subject": args.subject, "port": args.port})
+    print(f"Configured {len(projects)} linked workspace(s) for {address}.")
+    print("Keep nginx-proxy-key.conf private. Install it only on your trusted edge.")
+    print("No proxy, tunnel or gateway has started.")
+
+
+def gateway(args):
+    directory, info = settings(args.profile, "gateway")
+    binary = executable(args, GATEWAY)
+    address = origin(info["origin"])
+    env = clean_env()
+    env.update(KRAKEN_SYNC_AUTH="ntka", KRAKEN_SYNC_TOKEN_FILE=str(private(directory / "proxy.key")),
+               KRAKEN_SYNC_OWNER_SUB=info["subject"], KRAKEN_SYNC_ORIGIN=address,
+               KRAKEN_SYNC_ENGINE="claude-chat-only", KRAKEN_SYNC_PORT=str(port(info["port"])),
+               KRAKEN_SYNC_WORKSPACES_FILE=str(private(directory / "workspaces.json")),
+               KRAKEN_SYNC_STATE_DIR=str(private(directory / "state", True)),
+               KRAKEN_DESKTOP_BRIDGE_SOCKET=str(directory / "no-local-owner.sock"))
+    if args.control:
+        env.update(KRAKEN_SYNC_NATIVE_CONTROL="1",
+                   KRAKEN_SYNC_APPROVAL_AUDIT=str(private(directory / "approvals.jsonl")))
+    print("Starting a foreground gateway on loopback.",
+          "Native control enabled with an approval log." if args.control else "Native history is read-only.",
+          flush=True)
+    os.execve(binary, [binary], env)
+
+
+def edge(args):
+    directory, info = settings(args.profile, "gateway")
+    gateway_url = urlsplit(origin(info["origin"]))
+    issuer_url = urlsplit(origin(args.issuer))
+    require(gateway_url.port is None and issuer_url.port is None, "Edge templates use standard HTTPS on port 443.")
+    require(issuer_url.hostname != gateway_url.hostname, "Use a separate ntka issuer host.")
+    require(re.fullmatch(r"[A-Za-z0-9_:@.-]{1,255}", info["subject"]), "This subject needs manual nginx escaping.")
+    require(re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", args.client_id), "Use a simple OIDC client ID.")
+    templates = ROOT / "edge-templates"
+    assets = ROOT / "edge"
+    require(templates.is_dir() and assets.is_dir(), "Use the complete unpacked kit to stage the edge.")
+    tree = new_folder(args.destination)
+    dest = "etc/kraken-ntka/"
+    site = "opt/kraken-web-edge/"
+    def write(name, content):
+        result = tree / name
+        result.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        create(result, content)
+
+    def render(name):
+        content = (templates / name).read_text()
+        hosts = {"kraken.example.test": gateway_url.hostname, "login.example.test": issuer_url.hostname}
+        return re.sub(r"(?:kraken|login)[.]example[.]test", lambda match: hosts[match[0]], content)
+
+    cfg = render("kraken-ntka.oauth2-proxy.cfg").replace('client_id = "kraken"', f'client_id = "{args.client_id}"')
+    require("insecure_oidc_allow_unverified_email = false" in cfg, "Expected verified email enforcement.")
+    if args.renew_sessions:
+        require('cookie_refresh = "0s"' in cfg and 'cookie_expire = "4m"' in cfg,
+                "Review session defaults before enabling refresh.")
+        cfg = cfg.replace('cookie_refresh = "0s"', 'cookie_refresh = "2m"')
+        cfg = cfg.replace('cookie_expire = "4m"', 'cookie_expire = "8h"')
+        print("Renewable login needs a session-bound issuer, Valkey, and tested logout. See GATEWAY.md.")
+    write(dest + "oauth2-proxy.cfg", cfg)
+    subject = info["subject"].replace(".", "[.]")
+    write(dest + "nginx-edge-owner.conf", f'"~^{subject}$" /{site}owner;\n')
+    write(dest + "nginx-proxy-key.conf", private(directory / "nginx-proxy-key.conf").read_text())
+    for name, filename in {
+        "kraken-ntka.nginx-identity.conf": dest + "nginx-identity.conf",
+        "kraken-web-edge.nginx-mac.conf": dest + "nginx-edge-mac.conf",
+        "kraken-web-edge.nginx.conf": "etc/nginx/conf.d/kraken.conf",
+        "kraken-ntka.hosted-sessions.env": dest + "hosted-sessions.env",
+        "kraken-ntka-sessions.valkey.conf": "etc/kraken-ntka-sessions/valkey.conf",
+        "kraken-ntka-templates/error.html": site + "signin-templates/error.html",
+        "kraken-web-relay.tmpfiles.conf": "etc/tmpfiles.d/kraken-web-relay.conf",
+        "kraken-web-relay.sshd.conf": "etc/ssh/sshd_config.d/90-kraken.conf",
+        "kraken-ntka-proxy.service": "etc/systemd/system/kraken-ntka-proxy.service",
+        "kraken-ntka-sessions.service": "etc/systemd/system/kraken-ntka-sessions.service",
+        "kraken-ntka-proxy.service.d/hosted-sessions.conf": "etc/systemd/system/kraken-ntka-proxy.service.d/hosted-sessions.conf",
+    }.items():
+        text = render(name)
+        write(filename, text + "\nMatch all\n" if name.endswith(".sshd.conf") else text)
+    static = tree / site / "owner"
+    static.mkdir(mode=0o700)
+    for file in assets.iterdir():
+        if file.name == ".DS_Store":
+            continue
+        require(file.is_file() and not file.is_symlink(), "Invalid staged web asset")
+        (static / file.name).write_bytes(file.read_bytes())
+    print("Private edge tree staged at", tree)
+    print("Contains the proxy key. Only opt/kraken-web-edge/owner belongs in the static web root.")
+    print("Review GATEWAY.md for permissions, SSO credentials, TLS, the tunnel and tests. No host was changed.")
+
+
+def choose(items, display, message):
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "Choose the complete ID or use a private interactive terminal.")
+    require(items, message)
+    for index, row in enumerate(items, 1):
+        print(f"{index:2}. {display(row)}")
+    answer = input("Choose a number, or press Return to cancel: ").strip()
+    require(answer.isdecimal() and 1 <= int(answer) <= len(items), "Cancelled. No changes made.")
+    row = items[int(answer) - 1]
+    print(display(row))
+    require(input("Type DISOWN to confirm: ") == "DISOWN", "Cancelled. No changes made.")
+    return row
+
+
+def manage(args):
+    directory, info = settings(args.profile)
+    role = info["role"]
+    require(role in {"owner", "gateway"}, "Run this step on the trusted owner or gateway.")
+    if args.action in {"chats", "disown-chat"}:
+        require(role == "owner", "Run this step on the current execution owner.")
+        cmd = [executable(args, OWNER), "chat-devices", info["workspace"], directory / "owner.sock"]
+        if args.action == "chats":
+            run(*cmd, "list", timeout=120)
+        else:
+            if not args.thread and not args.revision:
+                records = json.loads(run(*cmd, "list", output=True, timeout=120))
+                row = choose([x for x in records if x["local"]],
+                             lambda x: f'{json.dumps(x["title"])} · {json.dumps(x["controller"]["frontend"]["name"])} · {json.dumps(x["thread"])}',
+                             "No local assignments to clear. A shared chat needs no new claim.")
+                args.thread, args.revision = row["thread"], row["controller"]["revision"]
+            require(args.thread and args.revision, "Supply both THREAD and REVISION or omit both.")
+            run(*cmd, "disown", args.thread, args.revision, timeout=120)
+        return
+    if role == "owner":
+        cmd = [executable(args, OWNER), "devices", private(directory / "owner.json")]
+    else:
+        cmd = [executable(args, GATEWAY), "devices", private(directory / "state", True)]
+    if args.action == "approve":
+        require(role == "gateway", "Direct clients use a one-use invitation on the owner.")
+        run(*cmd, "approve", args.id, args.name)
+    elif args.action == "disown":
+        if not args.id:
+            records = json.loads(run(*cmd, "list", output=True))
+            row = choose([x for x in records if x["state"] in ("approved", "invited", "invalid")],
+                         lambda x: f'{json.dumps(x["name"])} · {x["state"]} · {x["id"]}',
+                         "No active, invited or invalid devices here.")
+            args.id = row["id"]
+        run(*cmd, "disown", args.id)
+    else:
+        run(*cmd, "list")
+
+
+def main():
+    require(sys.version_info >= (3, 11), "Use Python 3.11 or later.")
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binaries", type=path, help="Developer use only. Directory of two trusted local builds.")
+    actions = parser.add_subparsers(dest="action", required=True)
+
+    def add(verb, help_text, handler=None, profile=True):
+        p = actions.add_parser(verb, help=help_text, description=help_text)
+        if profile:
+            p.add_argument("profile", type=path, help="Path to a private profile directory")
+        if handler:
+            p.set_defaults(handler=handler)
+        return p
+
+    add("check", "Verify the files in the locally built kit", profile=False)
+    add("rehearse", "Test temporary profiles on loopback with a fake provider", profile=False)
+    p = add("init", "Create a new, private owner profile", init)
+    p.add_argument("--workspace", type=path, required=True)
+    p.add_argument("--bind", default="127.0.0.1", help="Specific private IPv4 address reachable from trusted devices")
+    p.add_argument("--port", type=port, default=8788)
+    add("fingerprint", "Show the public certificate fingerprint and workspace",
+        lambda args: describe(*settings(args.profile, "owner")))
+    p = add("serve", "Run the workspace owner in the foreground", serve)
+    p.add_argument("--codex", type=path)
+    p.add_argument("--claude", type=path)
+    p = add("invite", "Issue one labelled, one-use code", invite)
+    p.add_argument("name", help="Choose a distinct device name")
+    p.add_argument("--file", type=path, help="Save the code to a new file in a private directory")
+    for verb in ("join", "inspect"):
+        p = add(verb, "Redeem an invitation to create a new terminal or gateway link" if verb == "join"
+                else "Inspect a code offline without redeeming it", join, verb == "join")
+        p.add_argument("--pin", required=True, help="Full owner SHA-256 fingerprint from a separate channel")
+        p.add_argument("--file", type=path, help="Read a private invitation file instead of prompting")
+    add("view", "Open an existing terminal link in this kit’s Mac viewer", view)
+    p = add("gateway-init", "Configure a private gateway for one or more joined owners", gateway_init)
+    p.add_argument("--origin", required=True)
+    p.add_argument("--subject", required=True, help="Immutable ntka owner subject")
+    p.add_argument("--port", type=port, default=8789)
+    p.add_argument("--project", nargs=3, metavar=("ID", "TITLE", "LINK"), required=True, action="append")
+    p = add("edge", "Stage a private HTTPS edge tree without modifying a live system", edge)
+    p.add_argument("destination", type=path)
+    p.add_argument("--issuer", required=True, help="Exact HTTPS ntka issuer origin")
+    p.add_argument("--client-id", default="kraken")
+    p.add_argument("--renew-sessions", action="store_true",
+                   help="Opt into 2-minute refresh and an 8-hour cookie for an issuer with revocable refresh tokens")
+    p = add("gateway", "Run the ntka gateway on loopback in the foreground", gateway)
+    p.add_argument("--control", action="store_true", help="Allow native chat actions and require an approval log")
+    add("devices", "List the local device registry and full IDs", manage)
+    p = add("approve", "Approve a hosted device ID verified on its own screen", manage)
+    p.add_argument("id")
+    p.add_argument("name")
+    p = add("disown", "Permanently remove an invitation or all sessions of a device here", manage)
+    p.add_argument("id", nargs="?", help="Full ID, or choose interactively")
+    add("chats", "List recorded chat controller assignments on this owner", manage)
+    p = add("disown-chat", "Clear one chat assignment without moving or deleting the chat", manage)
+    p.add_argument("thread", nargs="?")
+    p.add_argument("revision", nargs="?")
+    args = parser.parse_args()
+    if args.action == "rehearse":
+        run(sys.executable, "-B", ROOT / "tests/rehearse.py", executable(args, OWNER).parent, timeout=150)
+    elif args.action == "check":
+        require((ROOT / "verify.py").is_file(), "This command requires the complete locally built kit.")
+        run(sys.executable, "-B", ROOT / "verify.py", timeout=150)
+    else:
+        args.handler(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"Kraken stopped. {Path(error.cmd[0]).name} returned {error.returncode}.")
+    except subprocess.TimeoutExpired:
+        sys.exit("Kraken timed out. Check the owner and network before retrying.")
+    except (ValueError, OSError, EOFError, KeyError, TypeError, getpass.GetPassWarning) as error:
+        sys.exit(f"Kraken stopped. {error}")

@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package kraken.sync.v1;
+
+import "google/protobuf/struct.proto";
+
+// One frame per binary WebSocket message (kraken.protobuf.v1).
+// The Struct fields use the command, reply and event field names defined in
+// src/client_protocol.rs. Sequence numbers are restricted to 53 bits.
+message Frame {
+  uint32 version = 1;
+  string request_id = 2;
+  oneof payload {
+    google.protobuf.Struct command = 3;
+    google.protobuf.Struct result = 4;
+    ProtocolError error = 5;
+    google.protobuf.Struct event = 6;
+    OwnerValue owner_request = 7;
+    OwnerValue owner_reply = 8;
+    bytes owner_stream = 9;
+  }
+}
+
+message ProtocolError {
+  string code = 1;
+  string message = 2;
+}
+
+// Native owner operations use exact integers, including values above 2^53.
+// Stream messages carry bounded binary parts for an accepted owner operation.
+message OwnerValue {
+  oneof value {
+    google.protobuf.NullValue null = 1;
+    bool boolean = 2;
+    sint64 integer = 3;
+    uint64 unsigned_integer = 4;
+    double real = 5;
+    string text = 6;
+    OwnerArray array = 7;
+    OwnerObject object = 8;
+  }
+}
+
+message OwnerArray { repeated OwnerValue values = 1; }
+message OwnerObject { map<string, OwnerValue> fields = 1; }
